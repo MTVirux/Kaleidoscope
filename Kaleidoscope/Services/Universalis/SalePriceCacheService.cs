@@ -8,29 +8,34 @@ namespace Kaleidoscope.Services.Universalis;
 /// <summary>
 /// Cache service for sale price lookups with TTL support.
 /// Provides cache-first access to <see cref="KaleidoscopeDbService.GetMostRecentSalePrice"/>,
-/// <see cref="KaleidoscopeDbService.GetMostRecentSalePriceForWorld"/>, and 
-/// <see cref="KaleidoscopeDbService.GetLatestSalePrices"/> to avoid repeated DB queries.
+/// <see cref="KaleidoscopeDbService.GetMostRecentSalePriceForWorld"/>, and
+/// <see cref="KaleidoscopeDbService.GetSaleValues"/> to avoid repeated DB queries.
 /// </summary>
 /// <remarks>
 /// <para>
-/// This cache is specifically designed for sale price lookups used in outlier filtering
-/// during render loops. These lookups were previously hitting the DB directly on every frame,
-/// causing significant performance overhead.
+/// The most-recent-sale lookups feed outlier filtering during render loops. These lookups were
+/// previously hitting the DB directly on every frame, causing significant performance overhead.
+/// </para>
+/// <para>
+/// Sale values (quantity-weighted median of recent NQ and HQ sales, used for inventory valuation)
+/// are cached per item and per scope, where the scope is the sale window plus the world filters.
+/// Different price-match modes therefore never share an entry.
 /// </para>
 /// <para>
 /// Cache entries have a configurable TTL (default 30 seconds) after which they become stale.
-/// Stale entries are refreshed on next access. WebSocket sale events can update the cache
-/// directly to maintain freshness without DB queries.
+/// Stale entries are refreshed on next access. WebSocket sale events can update the most-recent-sale
+/// caches directly and invalidate the affected sale values.
 /// </para>
 /// </remarks>
 public sealed class SalePriceCacheService : IService, IDisposable
 {
     private readonly IPluginLog _log;
     private readonly KaleidoscopeDbService _dbService;
-    
+    private readonly ConfigurationService _configService;
+
     private readonly ConcurrentDictionary<(int ItemId, bool IsHq), SalePriceCacheEntry> _globalSaleCache = new();
     private readonly ConcurrentDictionary<(int ItemId, int WorldId, bool IsHq), SalePriceCacheEntry> _worldSaleCache = new();
-    private readonly ConcurrentDictionary<int, BatchSalePriceCacheEntry> _batchSaleCache = new();
+    private readonly ConcurrentDictionary<(int ItemId, string Scope), SaleValueCacheEntry> _saleValueCache = new();
     private readonly ConcurrentDictionary<(int ItemId, bool IsHq), byte> _globalRefreshInFlight = new();
     private readonly ConcurrentDictionary<(int ItemId, int WorldId, bool IsHq), byte> _worldRefreshInFlight = new();
     
@@ -44,10 +49,11 @@ public sealed class SalePriceCacheService : IService, IDisposable
     
     public int TtlSeconds { get; set; } = DefaultTtlSeconds;
     
-    public SalePriceCacheService(IPluginLog log, KaleidoscopeDbService dbService)
+    public SalePriceCacheService(IPluginLog log, KaleidoscopeDbService dbService, ConfigurationService configService)
     {
         _log = log;
         _dbService = dbService;
+        _configService = configService;
         LogService.Debug(LogCategory.Cache, "[SalePriceCache] Service initialized");
     }
     
@@ -67,7 +73,7 @@ public sealed class SalePriceCacheService : IService, IDisposable
     
     public int WorldCacheCount => _worldSaleCache.Count;
     
-    public int BatchCacheCount => _batchSaleCache.Count;
+    public int BatchCacheCount => _saleValueCache.Count;
     
     /// <summary>Cache hit rate as a percentage (0-100).</summary>
     public double HitRate
@@ -211,29 +217,32 @@ public sealed class SalePriceCacheService : IService, IDisposable
     }
     
     /// <summary>
-    /// Gets the latest sale prices for multiple items.
-    /// Cache-first: returns cached values if within TTL, fetches missing/expired from DB.
+    /// Gets the market value (quantity-weighted median of recent NQ and HQ sales) for multiple items.
+    /// Cache-first: returns cached values if within TTL, fetches missing/expired from DB synchronously,
+    /// so only call this from background threads.
     /// </summary>
-    /// <param name="itemIds">Item IDs to get prices for.</param>
+    /// <param name="itemIds">Item IDs to get values for.</param>
     /// <param name="includedWorldIds">Optional world filter.</param>
     /// <param name="excludedWorldIds">Optional world exclusion filter.</param>
-    /// <param name="maxAge">Optional maximum age for sale records.</param>
-    /// <returns>Dictionary of itemId -> (LastSaleNq, LastSaleHq).</returns>
-    public Dictionary<int, (int LastSaleNq, int LastSaleHq)> GetLatestSalePrices(
+    /// <returns>Dictionary of itemId -> value, only for items with a value above 0.</returns>
+    public Dictionary<int, int> GetSaleValues(
         IEnumerable<int> itemIds,
         IEnumerable<int>? includedWorldIds = null,
-        IEnumerable<int>? excludedWorldIds = null,
-        TimeSpan? maxAge = null)
+        IEnumerable<int>? excludedWorldIds = null)
     {
-        var result = new Dictionary<int, (int, int)>();
-        var itemIdList = itemIds.ToList();
+        var result = new Dictionary<int, int>();
+        var windowDays = Math.Clamp(_configService.Config.PriceTracking.SaleValueWindowDays, 1, 30);
+        var included = NormalizeWorldIds(includedWorldIds);
+        var excluded = NormalizeWorldIds(excludedWorldIds);
+        var scope = $"{windowDays}|i:{FormatWorldIds(included)}|e:{FormatWorldIds(excluded)}";
         var missingItems = new List<int>();
-        
-        foreach (var itemId in itemIdList)
+
+        foreach (var itemId in itemIds)
         {
-            if (_batchSaleCache.TryGetValue(itemId, out var entry) && !entry.IsExpired(TtlSeconds))
+            if (_saleValueCache.TryGetValue((itemId, scope), out var entry) && !entry.IsExpired(TtlSeconds))
             {
-                result[itemId] = (entry.LastSaleNq, entry.LastSaleHq);
+                if (entry.Value > 0)
+                    result[itemId] = entry.Value;
                 Interlocked.Increment(ref _cacheHits);
             }
             else
@@ -242,69 +251,69 @@ public sealed class SalePriceCacheService : IService, IDisposable
                 Interlocked.Increment(ref _cacheMisses);
             }
         }
-        
+
         if (missingItems.Count > 0 && _dbService != null)
         {
             Interlocked.Increment(ref _dbFetches);
-            var dbPrices = _dbService.GetLatestSalePrices(missingItems, includedWorldIds, excludedWorldIds, maxAge);
-            
-            foreach (var (itemId, prices) in dbPrices)
-            {
-                result[itemId] = prices;
-                _batchSaleCache[itemId] = new BatchSalePriceCacheEntry(prices.LastSaleNq, prices.LastSaleHq);
-            }
-            
+            var dbValues = _dbService.GetSaleValues(missingItems, included, excluded, TimeSpan.FromDays(windowDays));
+
+            // Items without data are cached as 0 so they are not refetched on every call
             foreach (var itemId in missingItems)
             {
-                if (!dbPrices.ContainsKey(itemId))
-                {
-                    _batchSaleCache[itemId] = new BatchSalePriceCacheEntry(0, 0);
-                }
+                var value = dbValues.GetValueOrDefault(itemId);
+                _saleValueCache[(itemId, scope)] = new SaleValueCacheEntry(value);
+                if (value > 0)
+                    result[itemId] = value;
             }
         }
-        
-        if (_batchSaleCache.Count > MaxCacheEntries)
+
+        if (_saleValueCache.Count > MaxCacheEntries)
         {
-            EvictOldestBatchEntries(MaxCacheEntries / 10);
+            EvictOldestSaleValueEntries(MaxCacheEntries / 10);
         }
-        
+
         return result;
     }
-    
+
     /// <summary>
-    /// Updates the batch sale price cache directly (e.g., from WebSocket events).
+    /// Drops cached sale values for the given items in every scope (e.g., after new sales are recorded).
     /// </summary>
-    public void UpdateBatchSalePrice(int itemId, int? lastSaleNq, int? lastSaleHq)
+    public void InvalidateSaleValues(IEnumerable<int> itemIds)
     {
-        if (_batchSaleCache.TryGetValue(itemId, out var existing))
+        var ids = itemIds.ToHashSet();
+        if (ids.Count == 0) return;
+
+        var removed = false;
+        foreach (var key in _saleValueCache.Keys)
         {
-            var nq = lastSaleNq ?? existing.LastSaleNq;
-            var hq = lastSaleHq ?? existing.LastSaleHq;
-            _batchSaleCache[itemId] = new BatchSalePriceCacheEntry(nq, hq);
+            if (ids.Contains(key.ItemId) && _saleValueCache.TryRemove(key, out _))
+                removed = true;
         }
-        else
-        {
-            _batchSaleCache[itemId] = new BatchSalePriceCacheEntry(lastSaleNq ?? 0, lastSaleHq ?? 0);
-        }
-        Interlocked.Increment(ref _version);
+
+        if (removed)
+            Interlocked.Increment(ref _version);
     }
-    
+
     public void Clear()
     {
         _globalSaleCache.Clear();
         _worldSaleCache.Clear();
-        _batchSaleCache.Clear();
+        _saleValueCache.Clear();
         Interlocked.Increment(ref _version);
         LogService.Debug(LogCategory.Cache, "[SalePriceCache] All caches cleared");
     }
-    
+
     public void InvalidateItem(int itemId)
     {
         _globalSaleCache.TryRemove((itemId, false), out _);
         _globalSaleCache.TryRemove((itemId, true), out _);
-        
-        _batchSaleCache.TryRemove(itemId, out _);
-        
+
+        var saleValueKeysToRemove = _saleValueCache.Keys.Where(k => k.ItemId == itemId).ToList();
+        foreach (var key in saleValueKeysToRemove)
+        {
+            _saleValueCache.TryRemove(key, out _);
+        }
+
         var worldKeysToRemove = _worldSaleCache.Keys.Where(k => k.ItemId == itemId).ToList();
         foreach (var key in worldKeysToRemove)
         {
@@ -313,14 +322,14 @@ public sealed class SalePriceCacheService : IService, IDisposable
 
         Interlocked.Increment(ref _version);
     }
-    
+
     public SalePriceCacheStatistics GetStatistics()
     {
         return new SalePriceCacheStatistics
         {
             GlobalCacheEntries = _globalSaleCache.Count,
             WorldCacheEntries = _worldSaleCache.Count,
-            BatchCacheEntries = _batchSaleCache.Count,
+            BatchCacheEntries = _saleValueCache.Count,
             CacheHits = CacheHits,
             CacheMisses = CacheMisses,
             DbFetches = DbFetches,
@@ -350,25 +359,34 @@ public sealed class SalePriceCacheService : IService, IDisposable
         }
     }
     
-    private void EvictOldestBatchEntries(int count)
+    private void EvictOldestSaleValueEntries(int count)
     {
-        var toRemove = _batchSaleCache
+        var toRemove = _saleValueCache
             .OrderBy(kvp => kvp.Value.Timestamp)
             .Take(count)
             .Select(kvp => kvp.Key)
             .ToList();
-        
+
         foreach (var key in toRemove)
         {
-            _batchSaleCache.TryRemove(key, out _);
+            _saleValueCache.TryRemove(key, out _);
         }
     }
-    
+
+    private static List<int>? NormalizeWorldIds(IEnumerable<int>? worldIds)
+    {
+        var list = worldIds?.Distinct().OrderBy(id => id).ToList();
+        return list is { Count: > 0 } ? list : null;
+    }
+
+    private static string FormatWorldIds(List<int>? worldIds)
+        => worldIds == null ? "*" : string.Join(',', worldIds);
+
     public void Dispose()
     {
         _globalSaleCache.Clear();
         _worldSaleCache.Clear();
-        _batchSaleCache.Clear();
+        _saleValueCache.Clear();
     }
 }
 
@@ -386,16 +404,14 @@ public sealed class SalePriceCacheEntry
     public bool IsExpired(int ttlSeconds) => (DateTime.UtcNow - Timestamp).TotalSeconds > ttlSeconds;
 }
 
-public sealed class BatchSalePriceCacheEntry
+public sealed class SaleValueCacheEntry
 {
-    public int LastSaleNq { get; }
-    public int LastSaleHq { get; }
+    public int Value { get; }
     public DateTime Timestamp { get; }
-    
-    public BatchSalePriceCacheEntry(int lastSaleNq, int lastSaleHq)
+
+    public SaleValueCacheEntry(int value)
     {
-        LastSaleNq = lastSaleNq;
-        LastSaleHq = lastSaleHq;
+        Value = value;
         Timestamp = DateTime.UtcNow;
     }
     

@@ -38,16 +38,14 @@ public static class ItemInventoryAggregator
         // Get all inventories across all characters
         var allInventories = inventoryCacheService.GetAllInventories();
 
-        // Get the current price for this item using cache
+        // Get the current global sale value for this item using cache
         long unitPrice = 0;
         if (salePriceCacheService != null)
         {
-            var prices = salePriceCacheService.GetLatestSalePrices(
-                new[] { (int)itemId },
-                includedWorldIds: null);
-            if (prices.TryGetValue((int)itemId, out var price))
+            var saleValues = salePriceCacheService.GetSaleValues(new[] { (int)itemId });
+            if (saleValues.TryGetValue((int)itemId, out var value))
             {
-                unitPrice = price.LastSaleNq > 0 ? price.LastSaleNq : price.LastSaleHq;
+                unitPrice = value;
             }
         }
 

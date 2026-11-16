@@ -412,9 +412,11 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
 
             foreach (var listing in listings)
             {
+                var receivedAt = DateTime.UtcNow;
                 var entry = new PriceFeedEntry
                 {
-                    ReceivedAt = DateTime.UtcNow,
+                    ReceivedAt = receivedAt,
+                    SaleTime = receivedAt,
                     EventType = "Listing Added",
                     ItemId = itemId,
                     WorldId = worldId,
@@ -450,9 +452,11 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
 
             foreach (var listing in listings)
             {
+                var receivedAt = DateTime.UtcNow;
                 var entry = new PriceFeedEntry
                 {
-                    ReceivedAt = DateTime.UtcNow,
+                    ReceivedAt = receivedAt,
+                    SaleTime = receivedAt,
                     EventType = "Listing Removed",
                     ItemId = itemId,
                     WorldId = worldId,
@@ -488,9 +492,11 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
 
             foreach (var sale in sales)
             {
+                var receivedAt = DateTime.UtcNow;
                 var entry = new PriceFeedEntry
                 {
-                    ReceivedAt = DateTime.UtcNow,
+                    ReceivedAt = receivedAt,
+                    SaleTime = GetSaleTime(sale, receivedAt),
                     EventType = "Sale",
                     ItemId = itemId,
                     WorldId = worldId,
@@ -578,7 +584,10 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
                 
                 case 0x08: // Boolean
                     return (data[position] != 0, position + 1);
-                
+
+                case 0x09: // UTC datetime (int64 ms since the Unix epoch)
+                    return (FromUnixMilliseconds(BitConverter.ToInt64(data, position)), position + 8);
+
                 case 0x10: // Int32
                     return (BitConverter.ToInt32(data, position), position + 4);
                 
@@ -631,6 +640,36 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
             return list.OfType<Dictionary<string, object?>>().ToList();
         }
         return null;
+    }
+
+    private static DateTime GetSaleTime(Dictionary<string, object?> sale, DateTime now)
+    {
+        sale.TryGetValue("timestamp", out var value);
+        DateTime? time = value switch
+        {
+            DateTime dt => dt,
+            int i => FromUnixTimestamp(i),
+            long l => FromUnixTimestamp(l),
+            double d => FromUnixTimestamp((long)d),
+            _ => null,
+        };
+
+        if (time is not { } t || t <= DateTime.UnixEpoch)
+            return now;
+        return t > now ? now : t;
+    }
+
+    // Universalis sends seconds, but values this large can only be milliseconds.
+    private static DateTime? FromUnixTimestamp(long value)
+    {
+        if (value <= 0) return null;
+        return FromUnixMilliseconds(value > 100_000_000_000 ? value : value * 1000);
+    }
+
+    private static DateTime? FromUnixMilliseconds(long ms)
+    {
+        try { return DateTime.UnixEpoch.AddMilliseconds(ms); }
+        catch (ArgumentOutOfRangeException) { return null; }
     }
 
     private void AddToFeed(PriceFeedEntry entry)

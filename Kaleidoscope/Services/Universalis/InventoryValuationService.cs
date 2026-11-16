@@ -7,9 +7,10 @@ using Kaleidoscope.Services.Inventory;
 namespace Kaleidoscope.Services.Universalis;
 
 /// <summary>
-/// Values character/retainer inventories from cached sale prices, writes periodic and event-driven
-/// value snapshots, and computes top-items-by-value listings. Resolves the effective price-match
-/// mode (World/DC/Region/Global) for a character's world. Collaborator of
+/// Values character/retainer inventories from cached sale values (quantity-weighted median of recent
+/// sales within the configured window), writes periodic and event-driven value snapshots, and
+/// computes top-items-by-value listings. Resolves the effective price-match mode
+/// (World/DC/Region/Global) for a character's world. Collaborator of
 /// <see cref="PriceTrackingService"/>, which orchestrates when snapshots are taken.
 /// </summary>
 public sealed class InventoryValuationService : IService, IDisposable
@@ -136,7 +137,7 @@ public sealed class InventoryValuationService : IService, IDisposable
             }
         }
 
-        // Get prices for all items using filtered sale records based on character's world
+        // Get values for all items using filtered sale records based on character's world
         if (itemQuantities.Count > 0)
         {
             // Get included worlds based on the character's world and price match mode
@@ -144,14 +145,12 @@ public sealed class InventoryValuationService : IService, IDisposable
                 ? GetValueCalculationWorldIds(characterWorldId.Value)
                 : null;
 
-            var prices = _salePriceCacheService.GetLatestSalePrices(itemQuantities.Keys, includedWorldIds);
+            var saleValues = _salePriceCacheService.GetSaleValues(itemQuantities.Keys, includedWorldIds);
 
             foreach (var (itemId, quantity) in itemQuantities)
             {
-                if (prices.TryGetValue(itemId, out var price))
+                if (saleValues.TryGetValue(itemId, out var unitPrice))
                 {
-                    // Use last sale NQ price first, then HQ if no NQ
-                    var unitPrice = price.LastSaleNq > 0 ? price.LastSaleNq : price.LastSaleHq;
                     itemValue += unitPrice * quantity;
 
                     itemContributions.Add((itemId, quantity, unitPrice));
@@ -349,18 +348,16 @@ public sealed class InventoryValuationService : IService, IDisposable
                 }
             }
 
-            // Get prices using filtered sale records based on character's world (or global for all)
+            // Get values using filtered sale records based on character's world (or global for all)
             var includedWorldIds = characterWorldId.HasValue
                 ? GetValueCalculationWorldIds(characterWorldId.Value)
                 : null; // Use global prices for multi-character view
-            var prices = _salePriceCacheService.GetLatestSalePrices(itemQuantities.Keys, includedWorldIds);
+            var saleValues = _salePriceCacheService.GetSaleValues(itemQuantities.Keys, includedWorldIds);
 
-            // Calculate values using last sale prices
             foreach (var (itemId, quantity) in itemQuantities)
             {
-                if (prices.TryGetValue(itemId, out var price))
+                if (saleValues.TryGetValue(itemId, out var unitPrice))
                 {
-                    var unitPrice = price.LastSaleNq > 0 ? price.LastSaleNq : price.LastSaleHq;
                     var value = unitPrice * quantity;
                     result.Add((itemId, quantity, value));
                 }

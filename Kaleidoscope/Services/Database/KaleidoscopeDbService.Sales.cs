@@ -1,3 +1,4 @@
+using Kaleidoscope.Services.Universalis;
 using Microsoft.Data.Sqlite;
 using System.Text;
 
@@ -6,7 +7,7 @@ namespace Kaleidoscope.Services.Database;
 public sealed partial class KaleidoscopeDbService
 {
 
-    public void SaveSaleRecord(int itemId, int worldId, int pricePerUnit, int quantity, bool isHq, int total, string? buyerName = null)
+    public void SaveSaleRecord(int itemId, int worldId, int pricePerUnit, int quantity, bool isHq, int total, string? buyerName = null, DateTime? saleTime = null)
     {
         ExecuteWrite("SaveSaleRecord", conn =>
         {
@@ -20,7 +21,7 @@ public sealed partial class KaleidoscopeDbService
             cmd.Parameters.AddWithValue("$qty", quantity);
             cmd.Parameters.AddWithValue("$hq", isHq ? 1 : 0);
             cmd.Parameters.AddWithValue("$total", total);
-            cmd.Parameters.AddWithValue("$time", DateTime.UtcNow.Ticks);
+            cmd.Parameters.AddWithValue("$time", ToUtcTicks(saleTime ?? DateTime.UtcNow));
             cmd.Parameters.AddWithValue("$buyer", (object?)buyerName ?? DBNull.Value);
             cmd.ExecuteNonQuery();
 
@@ -36,9 +37,9 @@ public sealed partial class KaleidoscopeDbService
 
     /// <summary>
     /// Saves multiple sale records in a single transaction for better performance.
-    /// Reduces lock contention by batching writes together.
+    /// Reduces lock contention by batching writes together. Rows are stamped with their sale time.
     /// </summary>
-    public void SaveSaleRecordsBatch(IEnumerable<(int ItemId, int WorldId, int PricePerUnit, int Quantity, bool IsHq, int Total, string? BuyerName)> records)
+    public void SaveSaleRecordsBatch(IEnumerable<(int ItemId, int WorldId, int PricePerUnit, int Quantity, bool IsHq, int Total, string? BuyerName, DateTime SaleTime)> records)
     {
         var recordList = records.ToList();
         if (recordList.Count == 0) return;
@@ -62,9 +63,7 @@ public sealed partial class KaleidoscopeDbService
                 var timeParam = cmd.Parameters.Add("$time", Microsoft.Data.Sqlite.SqliteType.Integer);
                 var buyerParam = cmd.Parameters.Add("$buyer", Microsoft.Data.Sqlite.SqliteType.Text);
 
-                var now = DateTime.UtcNow.Ticks;
-
-                foreach (var (itemId, worldId, pricePerUnit, quantity, isHq, total, buyerName) in recordList)
+                foreach (var (itemId, worldId, pricePerUnit, quantity, isHq, total, buyerName, saleTime) in recordList)
                 {
                     iidParam.Value = itemId;
                     widParam.Value = worldId;
@@ -72,7 +71,7 @@ public sealed partial class KaleidoscopeDbService
                     qtyParam.Value = quantity;
                     hqParam.Value = isHq ? 1 : 0;
                     totalParam.Value = total;
-                    timeParam.Value = now;
+                    timeParam.Value = ToUtcTicks(saleTime);
                     buyerParam.Value = (object?)buyerName ?? DBNull.Value;
                     cmd.ExecuteNonQuery();
                 }
@@ -143,22 +142,24 @@ public sealed partial class KaleidoscopeDbService
     }
 
     /// <summary>
-    /// Gets the latest sale price for items, optionally filtering by included or excluded worlds.
-    /// Returns item ID -> (LastSaleNq, LastSaleHq) based on the most recent sales.
+    /// Gets the market value of items as the quantity-weighted median of their recorded sales
+    /// (NQ and HQ combined), optionally filtering by included or excluded worlds.
+    /// Uses sales within <paramref name="window"/>, or the newest few when none are that recent.
+    /// Items without a usable value are left out.
     /// </summary>
-    /// <param name="itemIds">Item IDs to get prices for.</param>
+    /// <param name="itemIds">Item IDs to get values for.</param>
     /// <param name="includedWorldIds">If specified, only include sales from these worlds.</param>
     /// <param name="excludedWorldIds">If specified, exclude sales from these worlds (ignored if includedWorldIds is set).</param>
-    /// <param name="maxAge">Optional maximum age for sale records.</param>
-    public Dictionary<int, (int LastSaleNq, int LastSaleHq)> GetLatestSalePrices(
-        IEnumerable<int> itemIds, 
-        IEnumerable<int>? includedWorldIds = null,
-        IEnumerable<int>? excludedWorldIds = null,
-        TimeSpan? maxAge = null)
+    /// <param name="window">How far back sales count towards the median.</param>
+    public Dictionary<int, int> GetSaleValues(
+        IEnumerable<int> itemIds,
+        IEnumerable<int>? includedWorldIds,
+        IEnumerable<int>? excludedWorldIds,
+        TimeSpan window)
     {
-        var result = new Dictionary<int, (int, int)>();
+        var result = new Dictionary<int, int>();
 
-        return ExecuteRead("GetLatestSalePrices", result, conn =>
+        return ExecuteRead("GetSaleValues", result, conn =>
         {
             var itemIdList = itemIds.ToList();
             if (itemIdList.Count == 0) return result;
@@ -170,51 +171,42 @@ public sealed partial class KaleidoscopeDbService
 
             var itemInClause = AddParameterizedInClause(cmd, itemIdList, "$item");
 
-            var sql = new System.Text.StringBuilder();
-                sql.Append($@"
-                    WITH latest_sales AS (
-                        SELECT item_id, is_hq, price_per_unit,
-                               ROW_NUMBER() OVER (PARTITION BY item_id, is_hq ORDER BY timestamp DESC) as rn
-                        FROM sale_records
-                        WHERE item_id IN ({itemInClause})");
+            var sql = new StringBuilder();
+            sql.Append($"SELECT item_id, price_per_unit, quantity, timestamp FROM sale_records WHERE item_id IN ({itemInClause})");
 
-                // Inclusion filter takes precedence over exclusion
-                if (includedList.Count > 0)
-                {
-                    var worldInClause = AddParameterizedInClause(cmd, includedList, "$wld");
-                    sql.Append($" AND world_id IN ({worldInClause})");
-                }
-                else if (excludedList.Count > 0)
-                {
-                    var worldExClause = AddParameterizedInClause(cmd, excludedList, "$wex");
-                    sql.Append($" AND world_id NOT IN ({worldExClause})");
-                }
-
-                if (maxAge.HasValue)
-                {
-                    var cutoffTicks = (DateTime.UtcNow - maxAge.Value).Ticks;
-                    sql.Append(" AND timestamp >= $cutoff");
-                    cmd.Parameters.AddWithValue("$cutoff", cutoffTicks);
-                }
-
-                sql.Append(@"
-                    )
-                    SELECT item_id,
-                           MAX(CASE WHEN is_hq = 0 AND rn = 1 THEN price_per_unit END) as sale_nq,
-                           MAX(CASE WHEN is_hq = 1 AND rn = 1 THEN price_per_unit END) as sale_hq
-                    FROM latest_sales
-                    WHERE rn = 1
-                    GROUP BY item_id");
+            // Inclusion filter takes precedence over exclusion
+            if (includedList.Count > 0)
+            {
+                var worldInClause = AddParameterizedInClause(cmd, includedList, "$wld");
+                sql.Append($" AND world_id IN ({worldInClause})");
+            }
+            else if (excludedList.Count > 0)
+            {
+                var worldExClause = AddParameterizedInClause(cmd, excludedList, "$wex");
+                sql.Append($" AND world_id NOT IN ({worldExClause})");
+            }
 
             cmd.CommandText = sql.ToString();
 
+            var salesByItem = new Dictionary<int, List<(int Price, int Quantity, long TimestampTicks)>>();
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
-                var iid = reader.GetInt32(0);
-                var snq = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
-                var shq = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
-                result[iid] = (snq, shq);
+                var itemId = reader.GetInt32(0);
+                if (!salesByItem.TryGetValue(itemId, out var sales))
+                {
+                    sales = new List<(int, int, long)>();
+                    salesByItem[itemId] = sales;
+                }
+                sales.Add((reader.GetInt32(1), reader.GetInt32(2), reader.GetInt64(3)));
+            }
+
+            var cutoffTicks = (DateTime.UtcNow - window).Ticks;
+            foreach (var (itemId, sales) in salesByItem)
+            {
+                var value = SaleValueCalculator.ComputeValue(sales, cutoffTicks);
+                if (value > 0)
+                    result[itemId] = value;
             }
 
             return result;
@@ -395,5 +387,31 @@ public sealed partial class KaleidoscopeDbService
             return totalDeleted;
         });
     }
+
+    /// <summary>
+    /// Deletes sales older than <paramref name="maxAge"/>, always keeping the newest
+    /// <see cref="StorageSql.SaleMinKeep"/> per (item, world, hq). Returns the number of rows deleted.
+    /// </summary>
+    public int PruneSaleRecords(TimeSpan maxAge)
+    {
+        return ExecuteWrite("PruneSaleRecords", 0, conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = StorageSql.PruneSaleRecordsSql;
+            cmd.Parameters.AddWithValue("$cutoff", (DateTime.UtcNow - maxAge).Ticks);
+            cmd.Parameters.AddWithValue("$keep", StorageSql.SaleMinKeep);
+            var deleted = cmd.ExecuteNonQuery();
+
+            if (deleted > 0)
+            {
+                LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Pruned {deleted} old sale records");
+            }
+
+            return deleted;
+        });
+    }
+
+    private static long ToUtcTicks(DateTime time) =>
+        (time.Kind == DateTimeKind.Local ? time.ToUniversalTime() : time).Ticks;
 
 }

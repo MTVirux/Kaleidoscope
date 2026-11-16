@@ -125,8 +125,8 @@ public sealed partial class KaleidoscopeDbService
     }
 
     /// <summary>
-    /// Gets all item prices for multiple items at once.
-    /// Returns last sale prices for inventory value calculation.
+    /// Gets last sale prices for multiple items at once. Without a world, returns the most recently
+    /// updated non-zero NQ and HQ last sale across all worlds.
     /// </summary>
     public Dictionary<int, (int LastSaleNq, int LastSaleHq)> GetItemPricesBatch(IEnumerable<int> itemIds, int? worldId = null)
     {
@@ -151,14 +151,16 @@ public sealed partial class KaleidoscopeDbService
             }
             else
             {
-                // Get the most recent last sale price across all worlds (prefer most recently updated)
+                // Across all worlds, take the non-zero NQ and HQ last sale from the most recently updated row for each
                 cmd.CommandText = $@"
-                        SELECT item_id,
-                               MAX(CASE WHEN last_sale_nq > 0 THEN last_sale_nq END) as sale_nq,
-                               MAX(CASE WHEN last_sale_hq > 0 THEN last_sale_hq END) as sale_hq
-                        FROM item_prices
-                        WHERE item_id IN ({inClause})
-                        GROUP BY item_id";
+                        SELECT p.item_id,
+                               (SELECT last_sale_nq FROM item_prices
+                                WHERE item_id = p.item_id AND last_sale_nq > 0
+                                ORDER BY last_updated DESC LIMIT 1) as sale_nq,
+                               (SELECT last_sale_hq FROM item_prices
+                                WHERE item_id = p.item_id AND last_sale_hq > 0
+                                ORDER BY last_updated DESC LIMIT 1) as sale_hq
+                        FROM (SELECT DISTINCT item_id FROM item_prices WHERE item_id IN ({inClause})) p";
             }
 
             using var reader = cmd.ExecuteReader();

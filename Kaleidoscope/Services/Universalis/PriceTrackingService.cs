@@ -79,6 +79,8 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
 
     private PriceTrackingSettings Settings => _configService.Config.PriceTracking;
 
+    private TimeSpan SaleValueWindow => TimeSpan.FromDays(Math.Clamp(Settings.SaleValueWindowDays, 1, 30));
+
     public UniversalisWorldData? WorldData => _worldDataProvider.WorldData;
     public UniversalisService UniversalisService => _universalisService;
     public ListingsService ListingsService => _listingsService;
@@ -397,7 +399,6 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                 // Update SalePriceCacheService immediately for real-time inventory value calculations
                 _salePriceCacheService.UpdateGlobalSalePrice(entry.ItemId, entry.IsHq, entry.PricePerUnit);
                 _salePriceCacheService.UpdateWorldSalePrice(entry.ItemId, entry.WorldId, entry.IsHq, entry.PricePerUnit);
-                _salePriceCacheService.UpdateBatchSalePrice(entry.ItemId, lastSaleNq > 0 ? lastSaleNq : (int?)null, lastSaleHq > 0 ? lastSaleHq : (int?)null);
 
                 // Get existing cached prices to preserve min prices
                 var existingNq = 0;
@@ -417,6 +418,7 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                     IsHq: entry.IsHq,
                     Total: entry.Total,
                     BuyerName: entry.BuyerName,
+                    SaleTime: entry.SaleTime,
                     ExistingMinNq: existingNq,
                     ExistingMinHq: existingHq,
                     LastSaleNq: lastSaleNq,
@@ -464,6 +466,7 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                         IsHq: entry.IsHq,
                         Total: entry.Total,
                         BuyerName: null,
+                        SaleTime: entry.ReceivedAt,
                         ExistingMinNq: 0,
                         ExistingMinHq: 0,
                         LastSaleNq: 0,
@@ -534,9 +537,10 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                     if (sales.Count > 0)
                     {
                         var saleRecords = sales.Select(w => (
-                            w.ItemId, w.WorldId, w.PricePerUnit, w.Quantity, w.IsHq, w.Total, w.BuyerName
+                            w.ItemId, w.WorldId, w.PricePerUnit, w.Quantity, w.IsHq, w.Total, w.BuyerName, w.SaleTime
                         )).ToList();
                         _dbService.SaveSaleRecordsBatch(saleRecords);
+                        _salePriceCacheService.InvalidateSaleValues(sales.Select(s => s.ItemId).Distinct());
 
                         foreach (var w in sales)
                             MarkItemPriceDirty(w.ItemId, w.WorldId, w.ExistingMinNq, w.ExistingMinHq, w.LastSaleNq, w.LastSaleHq);
@@ -790,10 +794,11 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
         try
         {
             var deleted = _dbService.CleanupOldPriceData(Settings.RetentionDays);
+            var prunedSales = _dbService.PruneSaleRecords(SaleValueWindow);
             sw.Stop();
             LogService.Debug(LogCategory.PriceTracking,
-                $"[PriceTracking] Manual cleanup completed in {sw.ElapsedMilliseconds} ms — deleted {deleted} record(s)");
-            return deleted;
+                $"[PriceTracking] Manual cleanup completed in {sw.ElapsedMilliseconds} ms - deleted {deleted} record(s), pruned {prunedSales} sale record(s)");
+            return deleted + prunedSales;
         }
         catch (Exception ex)
         {
@@ -815,6 +820,8 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
             {
                 LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Cleaned up {deleted} old value history records");
             }
+
+            _dbService.PruneSaleRecords(SaleValueWindow);
         }
         catch (Exception ex)
         {
@@ -1059,6 +1066,7 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
 /// </summary>
 /// <param name="IsSale">Whether this is a sale event (true) or listing event (false).</param>
 /// <param name="BuyerName">Buyer name (for sales).</param>
+/// <param name="SaleTime">When the sale happened (UTC). Receive time for listings.</param>
 /// <param name="ExistingMinNq">Existing cached min NQ price.</param>
 /// <param name="ExistingMinHq">Existing cached min HQ price.</param>
 /// <param name="LastSaleNq">Last sale NQ price (for sales).</param>
@@ -1074,6 +1082,7 @@ internal readonly record struct PriceUpdateWorkItem(
     bool IsHq,
     int Total,
     string? BuyerName,
+    DateTime SaleTime,
     int ExistingMinNq,
     int ExistingMinHq,
     int LastSaleNq,

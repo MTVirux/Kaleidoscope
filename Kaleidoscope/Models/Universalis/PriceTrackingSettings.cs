@@ -81,6 +81,9 @@ public sealed class PriceTrackingSettings
     /// <summary>Maximum leniency multiplier for bulk sales (e.g., 1.5 = 50% more lenient for large stacks).</summary>
     public double BulkSaleMaxLeniency { get; set; } = 1.5;
 
+    /// <summary>Sales within this many days feed the item's market value. Older sales are pruned, keeping the newest few per item and world.</summary>
+    public int SaleValueWindowDays { get; set; } = 7;
+
     /// <summary>
     /// Minimum interval in milliseconds between event-driven inventory value recalculations.
     /// Lower values provide more responsive updates but increase CPU/DB load.

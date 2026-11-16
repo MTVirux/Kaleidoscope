@@ -753,8 +753,9 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             "• 1-3 days: Minimal storage, limited trend analysis\n" +
             "• 7 days: Good balance (default)\n" +
             "• 30+ days: Extended history, larger database\n\n" +
-            "Only inventory value history is time-limited. Sale records self-cap at a " +
-            "fixed count, and current prices are always kept as live state.\n\n" +
+            "This setting only covers inventory value history. Sale records are pruned to the " +
+            "sale value window (Universalis settings), keeping the newest 5 per item and world, " +
+            "and current prices are always kept as live state.\n\n" +
             "Older history is automatically deleted during cleanup.", sameLine: true, wrapMultiplier: 25f);
 
         // Cleanup interval
@@ -807,7 +808,8 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         if (!canRun) ImGui.EndDisabled();
         ImGui.SameLine();
         ImGuiHelpers.HelpMarker(
-            "Immediately deletes inventory value history older than the configured retention period.\n\n" +
+            "Immediately deletes inventory value history older than the configured retention period, " +
+            "and sale records older than the sale value window.\n\n" +
             "This is the same operation that runs automatically on the configured interval.", sameLine: true, wrapMultiplier: 25f);
 
         // Show result/error for a few seconds

@@ -145,6 +145,9 @@ public sealed class PriceFeedEntry
     /// <summary>When this entry was received.</summary>
     public DateTime ReceivedAt { get; set; }
 
+    /// <summary>When the sale happened according to Universalis (UTC). Equals ReceivedAt for listings.</summary>
+    public DateTime SaleTime { get; set; }
+
     /// <summary>The event type.</summary>
     public string EventType { get; set; } = string.Empty;
 

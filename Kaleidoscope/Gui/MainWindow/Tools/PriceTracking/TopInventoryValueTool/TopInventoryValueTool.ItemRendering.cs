@@ -136,9 +136,11 @@ public sealed partial class TopInventoryValueTool
         // Basic price info
         if (item.PriceInfo != null)
         {
-            ImGui.TextUnformatted($"Unit Price: {FormatUtils.FormatGil(item.PriceInfo.UnitPrice)}");
+            var unitValue = item.Quantity > 0 ? item.Value / item.Quantity : 0;
+            ImGui.TextUnformatted($"Unit Value: {FormatUtils.FormatGil(unitValue)}");
             ImGui.TextUnformatted($"Quantity: {item.Quantity:N0}");
             ImGui.TextUnformatted($"Total Value: {FormatUtils.FormatGil(item.Value)}");
+            ImGui.TextUnformatted($"Lowest Listing: {FormatUtils.FormatGil(item.PriceInfo.UnitPrice)}");
 
             // World info
             var worldName = _priceTrackingService.WorldData?.GetWorldName(item.PriceInfo.WorldId);

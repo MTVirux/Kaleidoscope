@@ -444,6 +444,24 @@ public sealed class UniversalisCategory : IConfigCategory
         ImGui.Separator();
         ImGui.Spacing();
 
+        // Sale value window
+        var windowDays = settings.SaleValueWindowDays;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.SliderInt("Sale value window##SaleValueWindow", ref windowDays, 1, 30, "%d days"))
+        {
+            settings.SaleValueWindowDays = Math.Clamp(windowDays, 1, 30);
+        }
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            _configService.Save();
+        ImGui.SameLine();
+        ImGuiHelpers.HelpMarker("Item value is the quantity-weighted median of sales in this window, with HQ and NQ combined.\n" +
+            "Items with no sales in the window use their latest 5 sales.\n" +
+            "Sales older than the window are pruned, keeping the newest 5 per item and world.");
+
+        ImGui.Spacing();
+        ImGui.Separator();
+        ImGui.Spacing();
+
         // Recalculation interval
         ImGui.TextUnformatted("Recalculation Interval");
         ImGui.Spacing();
