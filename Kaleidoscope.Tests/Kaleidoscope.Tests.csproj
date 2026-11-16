@@ -45,7 +45,7 @@
     <Compile Include="..\Kaleidoscope\Services\Profiler\ProfilerSnapshot.cs" />
     <Compile Include="..\Kaleidoscope\Services\Profiler\ProfilerCsvFormatter.cs" />
     <Compile Include="..\Kaleidoscope\Services\Universalis\SaleOutlierFilter.cs" />
-    <Compile Include="..\Kaleidoscope\Services\Universalis\SaleValueCalculator.cs" />
+    <Compile Include="..\Kaleidoscope\Services\Universalis\ItemValueCalculator.cs" />
     <Compile Include="..\Kaleidoscope\Models\Universalis\ListingsCacheEntry.cs" />
     <Compile Include="..\Kaleidoscope\Models\Universalis\RecentSalesCache.cs" />
     <Compile Include="..\Kaleidoscope\Models\Universalis\PriceTrackingSettings.cs" />

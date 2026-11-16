@@ -84,6 +84,9 @@ public sealed class PriceTrackingSettings
     /// <summary>Sales within this many days feed the item's market value. Older sales are pruned, keeping the newest few per item and world.</summary>
     public int SaleValueWindowDays { get; set; } = 7;
 
+    /// <summary>Older sales count less towards the item's market value. A sale this many days old counts half as much as a new one.</summary>
+    public double SaleHalfLifeDays { get; set; } = 3.0;
+
     /// <summary>
     /// Minimum interval in milliseconds between event-driven inventory value recalculations.
     /// Lower values provide more responsive updates but increase CPU/DB load.

@@ -90,12 +90,15 @@ public sealed class ListingsService : IDisposable, IService
     {
         try
         {
-            // Only apply "Listing Added" events. Sales are handled elsewhere, and "Listing Removed"
-            // events cannot be applied to the lowest-price cache (the removed price is no longer
-            // available), so applying them would pollute the cache with stale prices.
-            if (entry.EventType != "Listing Added") return;
+            var changed = entry.EventType switch
+            {
+                "Listing Added" => AddListingFromWebSocket(entry),
+                "Listing Removed" => RemoveListingFromWebSocket(entry),
+                _ => false
+            };
 
-            UpdateListingFromWebSocket(entry.ItemId, entry.WorldId, entry.PricePerUnit, entry.IsHq);
+            if (changed)
+                OnListingUpdated?.Invoke(entry.ItemId, entry.WorldId);
         }
         catch (Exception ex)
         {
@@ -103,87 +106,114 @@ public sealed class ListingsService : IDisposable, IService
         }
     }
 
-    /// <summary>
-    /// Updates the cached listing from a WebSocket event.
-    /// For "Listing Added" events, adds the price to the sorted list.
-    /// For "Listing Removed" events, we can't reliably update (would need full refresh).
-    /// </summary>
-    private void UpdateListingFromWebSocket(int itemId, int worldId, int price, bool isHq)
+    private bool AddListingFromWebSocket(PriceFeedEntry feed)
     {
-        if (price <= 0) return;
+        if (feed.PricePerUnit <= 0) return false;
 
-        var key = (itemId, worldId);
-        var now = DateTime.UtcNow;
-
-        _listingsCache.AddOrUpdate(
-            key,
-            // Add new entry
-            _ =>
-            {
-                var entry = new ListingsCacheEntry
-                {
-                    ItemId = itemId,
-                    WorldId = worldId,
-                    LastUpdated = now
-                };
-                entry.AddPrice(price, isHq);
-                return entry;
-            },
-            // Update existing entry - add to the sorted price list
-            (_, existing) =>
-            {
-                existing.AddPrice(price, isHq);
-                return existing;
-            });
-
-        OnListingUpdated?.Invoke(itemId, worldId);
+        var entry = _listingsCache.GetOrAdd((feed.ItemId, feed.WorldId), CreateEntry);
+        return entry.AddListing(feed.ListingId, feed.PricePerUnit, feed.Quantity, feed.IsHq);
     }
 
     /// <summary>
-    /// Updates listings from API data with full listing prices.
+    /// Removing from a lowest-k list keeps the remaining prefix correct; only the true k-th
+    /// listing is unknown until the next add or backfill.
     /// </summary>
-    private void UpdateListingsFromApi(int itemId, int worldId, IEnumerable<int> nqPrices, IEnumerable<int> hqPrices)
+    private bool RemoveListingFromWebSocket(PriceFeedEntry feed)
     {
-        var key = (itemId, worldId);
-        var now = DateTime.UtcNow;
+        return _listingsCache.TryGetValue((feed.ItemId, feed.WorldId), out var entry)
+            && entry.RemoveListing(feed.ListingId, feed.PricePerUnit, feed.Quantity, feed.IsHq);
+    }
 
-        var entry = new ListingsCacheEntry
+    private static ListingsCacheEntry CreateEntry((int itemId, int worldId) key)
+        => new() { ItemId = key.itemId, WorldId = key.worldId };
+
+    /// <summary>
+    /// Applies the listings from API market data to each world in the given scope. Each listing is
+    /// attributed to its own world; worlds without listings in the response get empty lists.
+    /// Falls back to the min prices only when the response has no listings at all.
+    /// </summary>
+    private void ApplyMarketDataToListings(int itemId, MarketBoardData marketData, IReadOnlyCollection<int> worldIds)
+    {
+        if (marketData.Listings == null)
         {
-            ItemId = itemId,
-            WorldId = worldId,
-            LastUpdated = now
-        };
-        entry.SetPrices(nqPrices, isHq: false);
-        entry.SetPrices(hqPrices, isHq: true);
+            var nq = MinPriceFallback(marketData.MinPriceNQ);
+            var hq = MinPriceFallback(marketData.MinPriceHQ);
+            foreach (var worldId in worldIds)
+            {
+                SetWorldListings(itemId, worldId, nq, hq);
+            }
+            return;
+        }
 
-        _listingsCache[key] = entry;
-    }
-
-    /// <summary>
-    /// Extracts the lowest NQ/HQ listing prices from API market data (falling back to the min
-    /// prices when individual listings are absent) and applies them to the cache for every world
-    /// in the given scope.
-    /// </summary>
-    private void ApplyMarketDataToListings(int itemId, MarketBoardData marketData, IEnumerable<int> worldIds)
-    {
-        var nqPrices = marketData.Listings?
-            .Where(l => !l.IsHq)
-            .OrderBy(l => l.PricePerUnit)
-            .Take(ListingsCacheEntry.MaxPricesPerType)
-            .Select(l => l.PricePerUnit)
-            .ToList() ?? (marketData.MinPriceNQ > 0 ? new List<int> { marketData.MinPriceNQ } : new List<int>());
-
-        var hqPrices = marketData.Listings?
-            .Where(l => l.IsHq)
-            .OrderBy(l => l.PricePerUnit)
-            .Take(ListingsCacheEntry.MaxPricesPerType)
-            .Select(l => l.PricePerUnit)
-            .ToList() ?? (marketData.MinPriceHQ > 0 ? new List<int> { marketData.MinPriceHQ } : new List<int>());
+        // World responses omit the world on each listing. Listings that stay unattributed land
+        // under the null key, which no world looks up.
+        int? defaultWorldId = marketData.WorldId ?? (worldIds.Count == 1 ? worldIds.First() : (int?)null);
+        var listingsByWorld = marketData.Listings.ToLookup(l => l.WorldId ?? defaultWorldId);
 
         foreach (var worldId in worldIds)
         {
-            UpdateListingsFromApi(itemId, worldId, nqPrices, hqPrices);
+            var listings = listingsByWorld[worldId];
+            SetWorldListings(itemId, worldId, ToCacheListings(listings, isHq: false), ToCacheListings(listings, isHq: true));
         }
+    }
+
+    private static List<(string? ListingId, int Price, int Quantity)> MinPriceFallback(int minPrice)
+    {
+        var listings = new List<(string? ListingId, int Price, int Quantity)>();
+        if (minPrice > 0) listings.Add((null, minPrice, 1));
+        return listings;
+    }
+
+    private static IEnumerable<(string? ListingId, int Price, int Quantity)> ToCacheListings(IEnumerable<MarketListing> listings, bool isHq)
+        => listings.Where(l => l.IsHq == isHq).Select(l => (l.ListingId, Price: l.PricePerUnit, l.Quantity));
+
+    private void SetWorldListings(
+        int itemId,
+        int worldId,
+        IEnumerable<(string? ListingId, int Price, int Quantity)> nqListings,
+        IEnumerable<(string? ListingId, int Price, int Quantity)> hqListings)
+    {
+        var entry = _listingsCache.GetOrAdd((itemId, worldId), CreateEntry);
+        entry.SetListings(nqListings, isHq: false);
+        entry.SetListings(hqListings, isHq: true);
+    }
+
+    /// <summary>
+    /// Collects the cached listings (HQ and NQ combined) per item across the worlds that pass the
+    /// filter. Inclusion takes precedence over exclusion; null or empty means no filter.
+    /// Items without listings are omitted.
+    /// </summary>
+    public Dictionary<int, List<(int Price, int Quantity)>> GetListingSamples(
+        IReadOnlyCollection<int> itemIds,
+        IReadOnlyCollection<int>? includedWorldIds,
+        IReadOnlyCollection<int>? excludedWorldIds)
+    {
+        var result = new Dictionary<int, List<(int Price, int Quantity)>>();
+        if (itemIds.Count == 0) return result;
+
+        var items = new HashSet<int>(itemIds);
+        var included = includedWorldIds is { Count: > 0 } ? new HashSet<int>(includedWorldIds) : null;
+        var excluded = included == null && excludedWorldIds is { Count: > 0 } ? new HashSet<int>(excludedWorldIds) : null;
+
+        foreach (var kvp in _listingsCache)
+        {
+            var (itemId, worldId) = kvp.Key;
+            if (!items.Contains(itemId)) continue;
+            if (included != null && !included.Contains(worldId)) continue;
+            if (excluded != null && excluded.Contains(worldId)) continue;
+
+            var listings = kvp.Value.GetListings();
+            if (listings.Count == 0) continue;
+
+            if (!result.TryGetValue(itemId, out var samples))
+            {
+                samples = new List<(int Price, int Quantity)>();
+                result[itemId] = samples;
+            }
+            samples.AddRange(listings);
+        }
+
+        return result;
     }
 
     /// <summary>

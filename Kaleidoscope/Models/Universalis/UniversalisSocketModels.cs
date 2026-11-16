@@ -160,6 +160,9 @@ public sealed class PriceFeedEntry
     /// <summary>The world name.</summary>
     public string? WorldName { get; set; }
 
+    /// <summary>The listing ID (for listing events).</summary>
+    public string? ListingId { get; set; }
+
     /// <summary>Price per unit.</summary>
     public int PricePerUnit { get; set; }
 

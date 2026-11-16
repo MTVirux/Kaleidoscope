@@ -1,4 +1,3 @@
-using Kaleidoscope.Services.Universalis;
 using Microsoft.Data.Sqlite;
 using System.Text;
 
@@ -142,24 +141,20 @@ public sealed partial class KaleidoscopeDbService
     }
 
     /// <summary>
-    /// Gets the market value of items as the quantity-weighted median of their recorded sales
-    /// (NQ and HQ combined), optionally filtering by included or excluded worlds.
-    /// Uses sales within <paramref name="window"/>, or the newest few when none are that recent.
-    /// Items without a usable value are left out.
+    /// Gets the recorded sales (NQ and HQ combined) of items, grouped by item and optionally
+    /// filtered by included or excluded worlds. Items without sales are left out.
     /// </summary>
-    /// <param name="itemIds">Item IDs to get values for.</param>
+    /// <param name="itemIds">Item IDs to get sales for.</param>
     /// <param name="includedWorldIds">If specified, only include sales from these worlds.</param>
     /// <param name="excludedWorldIds">If specified, exclude sales from these worlds (ignored if includedWorldIds is set).</param>
-    /// <param name="window">How far back sales count towards the median.</param>
-    public Dictionary<int, int> GetSaleValues(
+    public Dictionary<int, List<(int Price, int Quantity, long TimestampTicks)>> GetSaleSamples(
         IEnumerable<int> itemIds,
         IEnumerable<int>? includedWorldIds,
-        IEnumerable<int>? excludedWorldIds,
-        TimeSpan window)
+        IEnumerable<int>? excludedWorldIds)
     {
-        var result = new Dictionary<int, int>();
+        var result = new Dictionary<int, List<(int Price, int Quantity, long TimestampTicks)>>();
 
-        return ExecuteRead("GetSaleValues", result, conn =>
+        return ExecuteRead("GetSaleSamples", result, conn =>
         {
             var itemIdList = itemIds.ToList();
             if (itemIdList.Count == 0) return result;
@@ -188,25 +183,16 @@ public sealed partial class KaleidoscopeDbService
 
             cmd.CommandText = sql.ToString();
 
-            var salesByItem = new Dictionary<int, List<(int Price, int Quantity, long TimestampTicks)>>();
             using var reader = cmd.ExecuteReader();
             while (reader.Read())
             {
                 var itemId = reader.GetInt32(0);
-                if (!salesByItem.TryGetValue(itemId, out var sales))
+                if (!result.TryGetValue(itemId, out var sales))
                 {
                     sales = new List<(int, int, long)>();
-                    salesByItem[itemId] = sales;
+                    result[itemId] = sales;
                 }
                 sales.Add((reader.GetInt32(1), reader.GetInt32(2), reader.GetInt64(3)));
-            }
-
-            var cutoffTicks = (DateTime.UtcNow - window).Ticks;
-            foreach (var (itemId, sales) in salesByItem)
-            {
-                var value = SaleValueCalculator.ComputeValue(sales, cutoffTicks);
-                if (value > 0)
-                    result[itemId] = value;
             }
 
             return result;

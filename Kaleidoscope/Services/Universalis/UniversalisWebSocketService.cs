@@ -421,6 +421,7 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
                     ItemId = itemId,
                     WorldId = worldId,
                     WorldName = GetStringField(listing, "worldName"),
+                    ListingId = GetStringField(listing, "listingID"),
                     PricePerUnit = GetIntField(listing, "pricePerUnit"),
                     Quantity = GetIntField(listing, "quantity"),
                     IsHq = GetBoolField(listing, "hq"),
@@ -461,6 +462,7 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
                     ItemId = itemId,
                     WorldId = worldId,
                     WorldName = GetStringField(listing, "worldName"),
+                    ListingId = GetStringField(listing, "listingID"),
                     PricePerUnit = GetIntField(listing, "pricePerUnit"),
                     Quantity = GetIntField(listing, "quantity"),
                     IsHq = GetBoolField(listing, "hq"),
@@ -623,7 +625,12 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     private string? GetStringField(Dictionary<string, object?>? dict, string field)
     {
         if (dict == null || !dict.TryGetValue(field, out var val)) return null;
-        return val as string;
+        return val switch
+        {
+            string s => s,
+            int or long or double => Convert.ToString(val, CultureInfo.InvariantCulture),
+            _ => null
+        };
     }
 
     private bool GetBoolField(Dictionary<string, object?>? dict, string field)

@@ -454,9 +454,23 @@ public sealed class UniversalisCategory : IConfigCategory
         if (ImGui.IsItemDeactivatedAfterEdit())
             _configService.Save();
         ImGui.SameLine();
-        ImGuiHelpers.HelpMarker("Item value is the quantity-weighted median of sales in this window, with HQ and NQ combined.\n" +
-            "Items with no sales in the window use their latest 5 sales.\n" +
+        ImGuiHelpers.HelpMarker("Item value blends a recency-weighted, quantity-weighted median of sales in this window (HQ and NQ combined)\n" +
+            "with the median of the cheapest 5 current listings.\n" +
+            "The more and fresher the sales, the more they count.\n" +
+            "The value is never above that listing median, and uses sales or listings alone when only one exists.\n" +
             "Sales older than the window are pruned, keeping the newest 5 per item and world.");
+
+        var halfLifeDays = (float)settings.SaleHalfLifeDays;
+        ImGui.SetNextItemWidth(200);
+        if (ImGui.SliderFloat("Sale half-life##SaleHalfLife", ref halfLifeDays, 0.5f, 14f, "%.1f days"))
+        {
+            settings.SaleHalfLifeDays = Math.Round(Math.Clamp(halfLifeDays, 0.5f, 14f), 1);
+        }
+        if (ImGui.IsItemDeactivatedAfterEdit())
+            _configService.Save();
+        ImGui.SameLine();
+        ImGuiHelpers.HelpMarker("How quickly older sales lose weight in the item value.\n" +
+            "A sale this many days old counts half as much as a new one.");
 
         ImGui.Spacing();
         ImGui.Separator();

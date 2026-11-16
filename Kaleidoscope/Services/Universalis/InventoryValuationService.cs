@@ -7,8 +7,8 @@ using Kaleidoscope.Services.Inventory;
 namespace Kaleidoscope.Services.Universalis;
 
 /// <summary>
-/// Values character/retainer inventories from cached sale values (quantity-weighted median of recent
-/// sales within the configured window), writes periodic and event-driven value snapshots, and
+/// Values character/retainer inventories from cached item values (recent sales blended with current
+/// listings, see <see cref="ItemValueCalculator"/>), writes periodic and event-driven value snapshots, and
 /// computes top-items-by-value listings. Resolves the effective price-match mode
 /// (World/DC/Region/Global) for a character's world. Collaborator of
 /// <see cref="PriceTrackingService"/>, which orchestrates when snapshots are taken.
@@ -137,7 +137,7 @@ public sealed class InventoryValuationService : IService, IDisposable
             }
         }
 
-        // Get values for all items using filtered sale records based on character's world
+        // Get values for all items using market data filtered by the character's world
         if (itemQuantities.Count > 0)
         {
             // Get included worlds based on the character's world and price match mode
@@ -145,11 +145,11 @@ public sealed class InventoryValuationService : IService, IDisposable
                 ? GetValueCalculationWorldIds(characterWorldId.Value)
                 : null;
 
-            var saleValues = _salePriceCacheService.GetSaleValues(itemQuantities.Keys, includedWorldIds);
+            var itemValues = _salePriceCacheService.GetItemValues(itemQuantities.Keys, includedWorldIds);
 
             foreach (var (itemId, quantity) in itemQuantities)
             {
-                if (saleValues.TryGetValue(itemId, out var unitPrice))
+                if (itemValues.TryGetValue(itemId, out var unitPrice))
                 {
                     itemValue += unitPrice * quantity;
 
@@ -348,15 +348,15 @@ public sealed class InventoryValuationService : IService, IDisposable
                 }
             }
 
-            // Get values using filtered sale records based on character's world (or global for all)
+            // Get values using market data filtered by the character's world (or global for all)
             var includedWorldIds = characterWorldId.HasValue
                 ? GetValueCalculationWorldIds(characterWorldId.Value)
                 : null; // Use global prices for multi-character view
-            var saleValues = _salePriceCacheService.GetSaleValues(itemQuantities.Keys, includedWorldIds);
+            var itemValues = _salePriceCacheService.GetItemValues(itemQuantities.Keys, includedWorldIds);
 
             foreach (var (itemId, quantity) in itemQuantities)
             {
-                if (saleValues.TryGetValue(itemId, out var unitPrice))
+                if (itemValues.TryGetValue(itemId, out var unitPrice))
                 {
                     var value = unitPrice * quantity;
                     result.Add((itemId, quantity, value));

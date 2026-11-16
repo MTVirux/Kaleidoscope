@@ -540,7 +540,7 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                             w.ItemId, w.WorldId, w.PricePerUnit, w.Quantity, w.IsHq, w.Total, w.BuyerName, w.SaleTime
                         )).ToList();
                         _dbService.SaveSaleRecordsBatch(saleRecords);
-                        _salePriceCacheService.InvalidateSaleValues(sales.Select(s => s.ItemId).Distinct());
+                        _salePriceCacheService.InvalidateItemValues(sales.Select(s => s.ItemId).Distinct());
 
                         foreach (var w in sales)
                             MarkItemPriceDirty(w.ItemId, w.WorldId, w.ExistingMinNq, w.ExistingMinHq, w.LastSaleNq, w.LastSaleHq);

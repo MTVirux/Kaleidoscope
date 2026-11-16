@@ -1,13 +1,19 @@
 namespace Kaleidoscope.Models.Universalis;
 
 /// <summary>
-/// Cached lowest listing data for an item in a specific world.
-/// Stores up to 5 lowest prices for more accurate reference calculations.
+/// Cached lowest listings for an item in a specific world.
+/// Stores up to 5 cheapest listings per quality, with their quantities and listing IDs.
+/// Thread-safe: written on the WebSocket thread and read from background threads.
 /// </summary>
 public sealed class ListingsCacheEntry
 {
-    /// <summary>Maximum number of prices to track per quality type.</summary>
+    /// <summary>Maximum number of listings to track per quality type.</summary>
     public const int MaxPricesPerType = 5;
+
+    private readonly object _lock = new();
+    private readonly List<(string? ListingId, int Price, int Quantity)> _listingsNq = new();
+    private readonly List<(string? ListingId, int Price, int Quantity)> _listingsHq = new();
+    private DateTime _lastUpdated;
 
     /// <summary>The item ID.</summary>
     public int ItemId { get; set; }
@@ -16,56 +22,47 @@ public sealed class ListingsCacheEntry
     public int WorldId { get; set; }
 
     /// <summary>The lowest NQ listing prices (up to 5, sorted ascending). Empty if no NQ listings.</summary>
-    public List<int> LowestPricesNq { get; set; } = new();
+    public List<int> LowestPricesNq { get { lock (_lock) { return _listingsNq.Select(l => l.Price).ToList(); } } }
 
     /// <summary>The lowest HQ listing prices (up to 5, sorted ascending). Empty if no HQ listings.</summary>
-    public List<int> LowestPricesHq { get; set; } = new();
+    public List<int> LowestPricesHq { get { lock (_lock) { return _listingsHq.Select(l => l.Price).ToList(); } } }
 
     /// <summary>When this cache entry was last updated.</summary>
-    public DateTime LastUpdated { get; set; }
+    public DateTime LastUpdated
+    {
+        get { lock (_lock) { return _lastUpdated; } }
+        set { lock (_lock) { _lastUpdated = value; } }
+    }
 
     /// <summary>The lowest NQ listing price (0 if no NQ listings).</summary>
-    public int MinPriceNq => LowestPricesNq.Count > 0 ? LowestPricesNq[0] : 0;
+    public int MinPriceNq { get { lock (_lock) { return GetMin(_listingsNq); } } }
 
     /// <summary>The lowest HQ listing price (0 if no HQ listings).</summary>
-    public int MinPriceHq => LowestPricesHq.Count > 0 ? LowestPricesHq[0] : 0;
+    public int MinPriceHq { get { lock (_lock) { return GetMin(_listingsHq); } } }
 
     /// <summary>
     /// Gets the average of the lowest prices for NQ listings.
     /// Returns 0 if no listings exist.
     /// </summary>
-    public double AveragePriceNq => LowestPricesNq.Count > 0 ? LowestPricesNq.Average() : 0;
+    public double AveragePriceNq { get { lock (_lock) { return GetAverage(_listingsNq); } } }
 
     /// <summary>
     /// Gets the average of the lowest prices for HQ listings.
     /// Returns 0 if no listings exist.
     /// </summary>
-    public double AveragePriceHq => LowestPricesHq.Count > 0 ? LowestPricesHq.Average() : 0;
+    public double AveragePriceHq { get { lock (_lock) { return GetAverage(_listingsHq); } } }
 
     /// <summary>
     /// Gets the median of the lowest prices for NQ listings.
     /// More robust against outliers than average.
     /// </summary>
-    public double MedianPriceNq => GetMedian(LowestPricesNq);
+    public double MedianPriceNq { get { lock (_lock) { return GetMedian(_listingsNq); } } }
 
     /// <summary>
     /// Gets the median of the lowest prices for HQ listings.
     /// More robust against outliers than average.
     /// </summary>
-    public double MedianPriceHq => GetMedian(LowestPricesHq);
-
-    /// <summary>
-    /// Calculates the median of a list of prices.
-    /// </summary>
-    private static double GetMedian(List<int> prices)
-    {
-        if (prices.Count == 0) return 0;
-        // Prices are already sorted ascending
-        int mid = prices.Count / 2;
-        return prices.Count % 2 == 0
-            ? (prices[mid - 1] + prices[mid]) / 2.0
-            : prices[mid];
-    }
+    public double MedianPriceHq { get { lock (_lock) { return GetMedian(_listingsHq); } } }
 
     /// <summary>
     /// Gets the absolute lowest price (either NQ or HQ).
@@ -75,57 +72,141 @@ public sealed class ListingsCacheEntry
     {
         get
         {
-            if (MinPriceNq == 0 && MinPriceHq == 0) return 0;
-            if (MinPriceNq == 0) return MinPriceHq;
-            if (MinPriceHq == 0) return MinPriceNq;
-            return Math.Min(MinPriceNq, MinPriceHq);
+            lock (_lock)
+            {
+                var nq = GetMin(_listingsNq);
+                var hq = GetMin(_listingsHq);
+                if (nq == 0) return hq;
+                if (hq == 0) return nq;
+                return Math.Min(nq, hq);
+            }
         }
     }
 
+    private static int GetMin(List<(string? ListingId, int Price, int Quantity)> listings)
+        => listings.Count > 0 ? listings[0].Price : 0;
+
+    private static double GetAverage(List<(string? ListingId, int Price, int Quantity)> listings)
+        => listings.Count > 0 ? listings.Average(l => l.Price) : 0;
+
+    private static double GetMedian(List<(string? ListingId, int Price, int Quantity)> listings)
+    {
+        if (listings.Count == 0) return 0;
+        int mid = listings.Count / 2;
+        return listings.Count % 2 == 0
+            ? (listings[mid - 1].Price + listings[mid].Price) / 2.0
+            : listings[mid].Price;
+    }
+
     /// <summary>
-    /// Adds a price to the appropriate list, maintaining sorted order and max size.
+    /// Adds a listing to the appropriate quality list, keeping it sorted by price and capped at
+    /// <see cref="MaxPricesPerType"/>.
     /// </summary>
-    /// <param name="price">The price to add.</param>
-    /// <param name="isHq">Whether this is an HQ listing.</param>
-    /// <returns>True if the price was added or updated the list.</returns>
-    public bool AddPrice(int price, bool isHq)
+    /// <returns>True if the listing was kept.</returns>
+    public bool AddListing(string? listingId, int price, int quantity, bool isHq)
     {
         if (price <= 0) return false;
+        if (quantity <= 0) quantity = 1;
 
-        var list = isHq ? LowestPricesHq : LowestPricesNq;
-
-        // If list is empty or price is lower than highest in list, add it
-        if (list.Count < MaxPricesPerType || price < list[^1])
+        lock (_lock)
         {
-            // Insert in sorted position
-            var insertIndex = list.BinarySearch(price);
-            if (insertIndex < 0) insertIndex = ~insertIndex;
-            list.Insert(insertIndex, price);
+            if (listingId != null && (IndexOfId(_listingsNq, listingId) >= 0 || IndexOfId(_listingsHq, listingId) >= 0))
+                return false;
 
-            // Trim to max size
+            var list = isHq ? _listingsHq : _listingsNq;
+            var index = list.FindIndex(l => l.Price > price);
+            if (index < 0) index = list.Count;
+            list.Insert(index, (listingId, price, quantity));
+
             while (list.Count > MaxPricesPerType)
             {
                 list.RemoveAt(list.Count - 1);
             }
 
-            LastUpdated = DateTime.UtcNow;
-            return true;
+            _lastUpdated = DateTime.UtcNow;
+            return index < MaxPricesPerType;
         }
-
-        return false;
     }
 
     /// <summary>
-    /// Sets all prices from a collection (e.g., from API response).
+    /// Removes a listing by ID, or else the first listing of that quality with the same price and quantity.
     /// </summary>
-    /// <param name="prices">The prices to set.</param>
-    /// <param name="isHq">Whether these are HQ listings.</param>
-    public void SetPrices(IEnumerable<int> prices, bool isHq)
+    /// <returns>True if a listing was removed.</returns>
+    public bool RemoveListing(string? listingId, int price, int quantity, bool isHq)
     {
-        var list = isHq ? LowestPricesHq : LowestPricesNq;
-        list.Clear();
-        list.AddRange(prices.Where(p => p > 0).OrderBy(p => p).Take(MaxPricesPerType));
-        LastUpdated = DateTime.UtcNow;
+        if (quantity <= 0) quantity = 1;
+
+        lock (_lock)
+        {
+            if (listingId != null)
+            {
+                if (RemoveAt(_listingsNq, IndexOfId(_listingsNq, listingId))) return true;
+                if (RemoveAt(_listingsHq, IndexOfId(_listingsHq, listingId))) return true;
+            }
+
+            // A cached listing with a different known ID is a different listing.
+            var list = isHq ? _listingsHq : _listingsNq;
+            var index = list.FindIndex(l =>
+                l.Price == price && l.Quantity == quantity && (listingId == null || l.ListingId == null));
+            return RemoveAt(list, index);
+        }
+    }
+
+    private static int IndexOfId(List<(string? ListingId, int Price, int Quantity)> listings, string listingId)
+        => listings.FindIndex(l => l.ListingId == listingId);
+
+    private static bool RemoveAt(List<(string? ListingId, int Price, int Quantity)> listings, int index)
+    {
+        if (index < 0) return false;
+        listings.RemoveAt(index);
+        return true;
+    }
+
+    /// <summary>
+    /// Replaces the listings of one quality (e.g., from an API response), keeping the cheapest valid ones.
+    /// </summary>
+    public void SetListings(IEnumerable<(string? ListingId, int Price, int Quantity)> listings, bool isHq)
+    {
+        var lowest = listings
+            .Where(l => l.Price > 0)
+            .Select(l => (l.ListingId, l.Price, Quantity: Math.Max(l.Quantity, 1)))
+            .OrderBy(l => l.Price)
+            .Take(MaxPricesPerType)
+            .ToList();
+
+        lock (_lock)
+        {
+            var list = isHq ? _listingsHq : _listingsNq;
+            list.Clear();
+            list.AddRange(lowest);
+            _lastUpdated = DateTime.UtcNow;
+        }
+    }
+
+    /// <summary>
+    /// Adds a price with quantity 1 and no listing ID.
+    /// </summary>
+    /// <returns>True if the price was kept.</returns>
+    public bool AddPrice(int price, bool isHq) => AddListing(null, price, 1, isHq);
+
+    /// <summary>
+    /// Replaces the prices of one quality, each with quantity 1 and no listing ID.
+    /// </summary>
+    public void SetPrices(IEnumerable<int> prices, bool isHq)
+        => SetListings(prices.Select(p => (ListingId: (string?)null, Price: p, Quantity: 1)), isHq);
+
+    /// <summary>
+    /// Returns a snapshot of the cached listings of both qualities.
+    /// </summary>
+    public List<(int Price, int Quantity)> GetListings()
+    {
+        lock (_lock)
+        {
+            var result = new List<(int Price, int Quantity)>(_listingsNq.Count + _listingsHq.Count);
+            foreach (var l in _listingsNq) result.Add((l.Price, l.Quantity));
+            foreach (var l in _listingsHq) result.Add((l.Price, l.Quantity));
+            return result;
+        }
     }
 
     /// <summary>
@@ -133,6 +214,9 @@ public sealed class ListingsCacheEntry
     /// </summary>
     public bool IsStale(TimeSpan threshold)
     {
-        return DateTime.UtcNow - LastUpdated > threshold;
+        lock (_lock)
+        {
+            return DateTime.UtcNow - _lastUpdated > threshold;
+        }
     }
 }
