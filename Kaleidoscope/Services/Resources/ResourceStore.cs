@@ -132,6 +132,42 @@ public sealed class ResourceStore : IRequiredService
     }
 
     /// <summary>
+    /// Moves a resource held under a wrong key to its corrected key, after a database repair rewrote the row.
+    /// The old key's quantity leaves every aggregate. The corrected resource is then applied unless another item
+    /// has been seen in that slot since, or the corrected key already holds a newer value. Returns true if applied.
+    /// </summary>
+    public bool ReplaceKey(ResourceKey oldKey, Resource corrected)
+    {
+        lock (_lock)
+        {
+            var slotKey = (oldKey.OwnerId, oldKey.OwnerKind, oldKey.Container, oldKey.Slot);
+            uint? slotHolder = _bySlot.TryGetValue(slotKey, out var held) ? held : null;
+
+            if (_state.TryGetValue(oldKey, out var old))
+            {
+                ApplyWithAggregate(old with { Quantity = 0 });   // takes its quantity out of the aggregates
+                _state.Remove(oldKey);
+                _version++;
+            }
+
+            if (slotHolder.HasValue && slotHolder.Value != oldKey.ItemId && slotHolder.Value != corrected.Key.ItemId)
+            {
+                _bySlot[slotKey] = slotHolder.Value;   // the slot moved on; the stale entry is simply gone
+                return false;
+            }
+
+            if (_state.TryGetValue(corrected.Key, out var existing) && existing.UpdatedAt >= corrected.UpdatedAt)
+            {
+                _bySlot[slotKey] = corrected.Key.ItemId;
+                return false;
+            }
+
+            ApplyWithAggregate(corrected);
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Clear all in-memory state — current resources, aggregates, and secondary indexes.
     /// Used when the underlying DB is wiped (e.g., the Clear DB button) so the in-memory store
     /// matches the now-empty DB.

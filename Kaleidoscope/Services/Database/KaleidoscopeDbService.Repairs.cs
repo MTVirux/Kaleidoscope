@@ -11,6 +11,10 @@ public sealed partial class KaleidoscopeDbService
     public CounterRepairResult RestoreCounterSlotsFromHistory()
         => ExecuteWriteThrowing(conn => RunInTransaction(tx => DataRepairs.RestoreCounterSlots(conn, tx)));
 
+    /// <summary>Rewrites item ids still carrying the game's HQ/collectable offset. See <see cref="DataRepairs.CorrectOffsetItemIds"/>.</summary>
+    public (List<(Kaleidoscope.Models.Resources.ResourceKey OldKey, Kaleidoscope.Models.Resources.Resource Corrected)> Resources, int HistoryRows) CorrectOffsetItemIds()
+        => ExecuteWriteThrowing(conn => RunInTransaction(tx => DataRepairs.CorrectOffsetItemIds(conn, tx)));
+
     /// <summary>
     /// Deletes the duplicate currency history rows the currency tracker wrote next to the resource writer's own
     /// rows (see <see cref="DataRepairs.FindDuplicateSamples"/>). Plans on a dedicated read-only connection, then

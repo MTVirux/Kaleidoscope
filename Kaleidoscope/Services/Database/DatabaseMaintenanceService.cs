@@ -51,6 +51,7 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
         {
             new("counter-slots-v1", "Restore currencies that overwrote each other", _ => RestoreCounterSlots()),
             new("duplicate-currency-rows-v1", "Remove duplicate currency history rows", RemoveDuplicateCurrencyRows),
+            new("offset-item-ids-v1", "Correct old HQ and collectable item ids", _ => CorrectOffsetItemIds()),
         };
         _loop = Task.Run(() => RunLoopAsync(_cts.Token));
     }
@@ -250,6 +251,22 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
             LogService.Error(LogCategory.Database, $"[DbMaintenance] Price history thinning failed, will retry next cycle: {ex.Message}", ex);
             done.Add($"price history thinning failed: {ex.Message}");
         }
+    }
+
+    /// <summary>Rewrites raw HQ/collectable item ids to base ids and moves the affected stacks in the store.</summary>
+    private string CorrectOffsetItemIds()
+    {
+        var (rows, history) = _db.CorrectOffsetItemIds();
+        var applied = 0;
+        foreach (var (oldKey, corrected) in rows)
+        {
+            if (_store.ReplaceKey(oldKey, corrected))
+                applied++;
+        }
+
+        var hq = rows.Count(r => (r.Corrected.Flags & ResourceFlags.HQ) != 0 && r.OldKey.ItemId >= DataRepairs.HqOffset);
+        return $"{rows.Count} item row(s) corrected ({hq} HQ, {rows.Count - hq} collectable; {applied} updated in memory), "
+             + $"{history:N0} history row(s) corrected";
     }
 
     private string RemoveDuplicateCurrencyRows(CancellationToken ct)

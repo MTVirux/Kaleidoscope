@@ -123,6 +123,93 @@ public static class DataRepairs
         return new CounterRepairResult(restored, removed);
     }
 
+    /// <summary>The game adds this to an item id for the high-quality version.</summary>
+    public const uint HqOffset = 1_000_000;
+
+    /// <summary>The game adds this to an item id for the collectable version.</summary>
+    public const uint CollectableOffset = 500_000;
+
+    /// <summary>Containers whose item ids are synthetic counters or aggregates, never game item ids.</summary>
+    private static readonly int[] NonItemContainers =
+    {
+        (int)Container.SpecialPlayer, (int)Container.SpecialFreeCompany, (int)Container.PlayerAggregate,
+        (int)Container.RetainerAggregate, (int)Container.RetainerGil, (int)Container.FreeCompanyGil,
+    };
+
+    /// <summary>
+    /// Rows holding a raw game item id: HQ (+1,000,000) or collectable (+500,000) offset still applied. Excludes
+    /// the synthetic counter ids and containers that never hold game items. Real item ids are far below 500,000.
+    /// </summary>
+    private static string OffsetItemFilter =>
+        $"item_id >= {CollectableOffset} AND item_id < {2 * HqOffset} " +
+        $"AND NOT (item_id > {ResourceCatalog.SyntheticIdBase} AND item_id < {ResourceCatalog.SyntheticIdBase + 100}) " +
+        $"AND container NOT IN ({string.Join(",", NonItemContainers)})";
+
+    private const string BaseIdSql = "CASE WHEN item_id >= 1000000 THEN item_id - 1000000 ELSE item_id - 500000 END";
+    private const string OffsetFlagSql = "CASE WHEN item_id >= 1000000 THEN 1 ELSE 2 END";   // ResourceFlags.HQ / Collectable
+
+    /// <summary>
+    /// Inventory events before base item ids were used stored the game's raw id, which carries the HQ
+    /// (+1,000,000) or collectable (+500,000) offset, so those stacks were counted as a different item. This
+    /// rewrites them to the base id with the HQ / Collectable flag, in <c>resources</c> and <c>resource_history</c>.
+    /// Returns the corrected resources rows (old key and corrected resource) so the in-memory store can follow,
+    /// and the number of history rows corrected. Idempotent.
+    /// </summary>
+    public static (List<(ResourceKey OldKey, Resource Corrected)> Resources, int HistoryRows) CorrectOffsetItemIds(
+        SqliteConnection conn, SqliteTransaction tx)
+    {
+        var corrected = new List<(ResourceKey, Resource)>();
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = $@"SELECT owner_id, owner_kind, container, item_id, slot, quantity, flags, spiritbond,
+                                        collectability, condition, glamour_id, updated_at
+                                 FROM resources WHERE {OffsetItemFilter}";
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                var oldKey = new ResourceKey
+                {
+                    OwnerId = (ulong)r.GetInt64(0),
+                    OwnerKind = (OwnerKind)r.GetInt32(1),
+                    Container = (Container)r.GetInt32(2),
+                    ItemId = (uint)r.GetInt64(3),
+                    Slot = (short)r.GetInt32(4),
+                };
+                var hq = oldKey.ItemId >= HqOffset;
+                corrected.Add((oldKey, new Resource
+                {
+                    Key = oldKey with { ItemId = oldKey.ItemId - (hq ? HqOffset : CollectableOffset) },
+                    Quantity = r.GetInt64(5),
+                    Flags = (ResourceFlags)r.GetInt32(6) | (hq ? ResourceFlags.HQ : ResourceFlags.Collectable),
+                    Spiritbond = (ushort)r.GetInt32(7),
+                    Collectability = (ushort)r.GetInt32(8),
+                    Condition = (ushort)r.GetInt32(9),
+                    GlamourId = (uint)r.GetInt64(10),
+                    UpdatedAt = new DateTime(r.GetInt64(11), DateTimeKind.Utc),
+                }));
+            }
+        }
+
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            // SET expressions all read the row's old values, so item_id in the flag CASE is still the raw id.
+            cmd.CommandText = $"UPDATE resources SET flags = flags | {OffsetFlagSql}, item_id = {BaseIdSql} WHERE {OffsetItemFilter}";
+            cmd.ExecuteNonQuery();
+        }
+
+        int history;
+        using (var cmd = conn.CreateCommand())
+        {
+            cmd.Transaction = tx;
+            cmd.CommandText = $"UPDATE resource_history SET item_id = {BaseIdSql} WHERE {OffsetItemFilter}";
+            history = cmd.ExecuteNonQuery();
+        }
+
+        return (corrected, history);
+    }
+
     /// <summary>How far after a sample row the resource writer's row for the same change can land.</summary>
     public static readonly TimeSpan DuplicateWindow = TimeSpan.FromSeconds(60);
 
