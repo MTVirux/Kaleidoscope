@@ -157,7 +157,7 @@ public sealed partial class ResourceDbWriter : IDisposable
     private void BindUpsert(ResourceWrite w)
     {
         var r = w.Resource;
-        var k = r.Key;
+        var k = ResourceCatalog.NormalizeKey(r.Key);   // counters never share a primary-key slot
         _upsert!.Parameters["$oid"].Value   = (long)k.OwnerId;
         _upsert.Parameters["$okind"].Value  = (int)k.OwnerKind;
         _upsert.Parameters["$pid"].Value    = (long)w.ParentOwnerId;

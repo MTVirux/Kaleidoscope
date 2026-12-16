@@ -33,6 +33,7 @@
     <Compile Include="..\Kaleidoscope\Services\Database\StorageSql.cs" />
     <Compile Include="..\Kaleidoscope\Services\Database\RawSqlClassifier.cs" />
     <Compile Include="..\Kaleidoscope\Services\Database\DatabaseBackup.cs" />
+    <Compile Include="..\Kaleidoscope\Services\Database\DataRepairs.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\SourceTagSink.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\ResourceObservationService.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\LoadedContainerSet.cs" />

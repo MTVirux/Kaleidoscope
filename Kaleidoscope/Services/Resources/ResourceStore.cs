@@ -117,6 +117,21 @@ public sealed class ResourceStore : IRequiredService
     }
 
     /// <summary>
+    /// Applies <paramref name="resource"/> only when the store has nothing for its key or holds an older value.
+    /// Used to load rows a database repair wrote, without overriding a newer live capture. Returns true if applied.
+    /// </summary>
+    public bool ApplyIfNewer(Resource resource)
+    {
+        lock (_lock)
+        {
+            if (_state.TryGetValue(resource.Key, out var existing) && existing.UpdatedAt >= resource.UpdatedAt)
+                return false;
+            ApplyWithAggregate(resource);
+            return true;
+        }
+    }
+
+    /// <summary>
     /// Clear all in-memory state — current resources, aggregates, and secondary indexes.
     /// Used when the underlying DB is wiped (e.g., the Clear DB button) so the in-memory store
     /// matches the now-empty DB.

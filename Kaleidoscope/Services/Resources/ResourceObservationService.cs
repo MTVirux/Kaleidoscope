@@ -68,6 +68,7 @@ public sealed class ResourceObservationService : IRequiredService
     /// </summary>
     public void RecordObservation(ResourceObservation obs)
     {
+        obs = obs with { Key = ResourceCatalog.NormalizeKey(obs.Key) };
         bool changed;
         lock (_observationLock)
             changed = ApplyLocked(obs);
@@ -102,8 +103,9 @@ public sealed class ResourceObservationService : IRequiredService
         List<ResourceKey>? changedKeys = null;
         lock (_observationLock)
         {
-            foreach (var obs in batch)
+            foreach (var raw in batch)
             {
+                var obs = raw with { Key = ResourceCatalog.NormalizeKey(raw.Key) };
                 if (ApplyLocked(obs))
                     (changedKeys ??= new List<ResourceKey>(batch.Count)).Add(obs.Key);
             }

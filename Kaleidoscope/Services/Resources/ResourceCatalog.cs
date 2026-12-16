@@ -18,6 +18,33 @@ public static class ResourceCatalog
     public const uint AlliedSealsItemId = 1_000_004;
     public const uint FCCreditsItemId   = 1_000_005;
 
+    /// <summary>Base of the synthetic id range; synthetic ids are 1_000_001..1_000_099.</summary>
+    public const uint SyntheticIdBase = 1_000_000;
+
+    /// <summary>The game-memory counters MemoryPoller stores in <see cref="Container.SpecialPlayer"/>.</summary>
+    public static readonly IReadOnlyList<uint> PlayerCounterItemIds = new[] { GilItemId, MGPItemId, WolfMarksItemId, AlliedSealsItemId };
+
+    public static bool IsSyntheticItemId(uint itemId) => itemId > SyntheticIdBase && itemId < SyntheticIdBase + 100;
+
+    /// <summary>
+    /// Slot that a synthetic counter occupies in <see cref="Container.SpecialPlayer"/>. The resources table's
+    /// primary key is (owner, kind, container, slot) without the item id, so counters sharing that container must
+    /// not share a slot: when gil, MGP, Wolf Marks and Allied Seals all used -1 they overwrote each other.
+    /// Gil keeps -1 (so existing gil rows stay put); every other counter gets -(id - 1_000_000).
+    /// </summary>
+    public static short CounterSlot(uint itemId)
+        => IsSyntheticItemId(itemId) ? (short)-(int)(itemId - SyntheticIdBase) : (short)-1;
+
+    /// <summary>
+    /// Puts every <see cref="Container.SpecialPlayer"/> counter on its own <see cref="CounterSlot"/>, whatever slot
+    /// the caller passed. Applied where observations enter the store and where stored rows are loaded, so the
+    /// in-memory key and the database row always agree. Other containers are returned unchanged.
+    /// </summary>
+    public static ResourceKey NormalizeKey(ResourceKey key)
+        => key.Container == Container.SpecialPlayer && IsSyntheticItemId(key.ItemId)
+            ? key with { Slot = CounterSlot(key.ItemId) }
+            : key;
+
     /// <summary>
     /// Map a Dalamud GameInventoryType numeric value to our Container enum.
     /// Caller passes the int value (cast from GameInventoryType) so this class

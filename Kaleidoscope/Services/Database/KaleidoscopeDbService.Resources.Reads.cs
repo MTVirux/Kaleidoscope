@@ -389,20 +389,23 @@ public sealed partial class KaleidoscopeDbService
             cmd.CommandText = @"
                     SELECT owner_id, owner_kind, container, item_id, slot,
                            quantity, flags, spiritbond, collectability, condition, glamour_id, updated_at
-                    FROM resources";
+                    FROM resources
+                    ORDER BY updated_at";   // oldest first, so the newest row wins if two map to one key
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
                     var resource = new Kaleidoscope.Models.Resources.Resource
                     {
-                        Key = new Kaleidoscope.Models.Resources.ResourceKey
+                        // Normalized so a counter row still on a shared slot (written before counters got
+                        // their own slots) loads under the same key the live capture now uses.
+                        Key = Resources.ResourceCatalog.NormalizeKey(new Kaleidoscope.Models.Resources.ResourceKey
                         {
                             OwnerId   = (ulong)r.GetInt64(0),
                             OwnerKind = (Kaleidoscope.Models.Resources.OwnerKind)r.GetInt32(1),
                             Container = (Kaleidoscope.Models.Resources.Container)r.GetInt32(2),
                             ItemId    = (uint)r.GetInt64(3),
                             Slot      = (short)r.GetInt32(4),
-                        },
+                        }),
                         Quantity = r.GetInt64(5),
                         Flags = (Kaleidoscope.Models.Resources.ResourceFlags)r.GetInt32(6),
                         Spiritbond = (ushort)r.GetInt32(7),
