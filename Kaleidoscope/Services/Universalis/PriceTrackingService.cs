@@ -29,6 +29,7 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
     private readonly KaleidoscopeDbService _dbService;
     private readonly WorldDataProvider _worldDataProvider;
     private readonly InventoryValuationService _inventoryValuationService;
+    private readonly DatabaseMaintenanceService _maintenanceService;
 
     private DateTime _lastCleanup = DateTime.MinValue;
     private DateTime _lastValueSnapshot = DateTime.MinValue;
@@ -125,7 +126,8 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
         SalePriceCacheService salePriceCacheService,
         KaleidoscopeDbService dbService,
         WorldDataProvider worldDataProvider,
-        InventoryValuationService inventoryValuationService)
+        InventoryValuationService inventoryValuationService,
+        DatabaseMaintenanceService maintenanceService)
     {
         _log = log;
         _framework = framework;
@@ -139,6 +141,7 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
         _dbService = dbService;
         _worldDataProvider = worldDataProvider;
         _inventoryValuationService = inventoryValuationService;
+        _maintenanceService = maintenanceService;
 
         // Use bounded channel to prevent unbounded memory growth during high WebSocket activity
         // 10000 items handles bursts; DropOldest discards stale prices (acceptable for market data)
@@ -942,25 +945,22 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
         => _inventoryValuationService.CalculateInventoryValueAsync(characterId, includeRetainers);
 
     /// <summary>
-    /// Manually triggers price data retention cleanup.
-    /// Returns the number of records deleted.
+    /// Manually triggers price data cleanup: prunes sale records to the sale value window, then takes a verified
+    /// backup and thins value history by age (see <see cref="DatabaseMaintenanceService"/>). Returns a summary.
     /// </summary>
-    public async Task<int> TriggerCleanupAsync()
+    public async Task<string> TriggerCleanupAsync()
     {
-        if (_disposed) return 0;
+        if (_disposed) return "Price tracking is shutting down";
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        LogService.Debug(LogCategory.PriceTracking,
-            $"[PriceTracking] Manual cleanup started — retaining last {Settings.RetentionDays} day(s) of value history");
-
         try
         {
-            var deleted = _dbService.CleanupOldPriceData(Settings.RetentionDays);
             var prunedSales = _dbService.PruneSaleRecords(SaleValueWindow);
+            var maintenance = await Task.Run(() => _maintenanceService.RunCleanupNow());
             sw.Stop();
-            LogService.Debug(LogCategory.PriceTracking,
-                $"[PriceTracking] Manual cleanup completed in {sw.ElapsedMilliseconds} ms - deleted {deleted} record(s), pruned {prunedSales} sale record(s)");
-            return deleted + prunedSales;
+            var summary = $"{prunedSales:N0} old sale record(s) pruned; {maintenance}";
+            LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Manual cleanup completed in {sw.ElapsedMilliseconds} ms - {summary}");
+            return summary;
         }
         catch (Exception ex)
         {
@@ -971,18 +971,17 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
         }
     }
 
+    /// <summary>
+    /// Periodic cleanup: prunes sale records only. Value history is never deleted here any more (this used to
+    /// delete every inventory_value_history row older than RetentionDays); it is thinned by age, after a verified
+    /// backup, by <see cref="DatabaseMaintenanceService"/>.
+    /// </summary>
     private async Task PerformCleanupAsync()
     {
         if (_disposed) return;
 
         try
         {
-            var deleted = _dbService.CleanupOldPriceData(Settings.RetentionDays);
-            if (deleted > 0)
-            {
-                LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Cleaned up {deleted} old value history records");
-            }
-
             _dbService.PruneSaleRecords(SaleValueWindow);
         }
         catch (Exception ex)

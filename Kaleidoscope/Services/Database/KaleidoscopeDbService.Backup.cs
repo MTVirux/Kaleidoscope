@@ -184,16 +184,29 @@ public sealed partial class KaleidoscopeDbService
 
     // ── maintenance_state: when maintenance last ran, which one-time repairs are done ─────────────
 
-    /// <summary>Reads one value from maintenance_state, or null.</summary>
+    /// <summary>maintenance_state values already read or written; the UI reads them every frame.</summary>
+    private readonly ConcurrentDictionary<string, string?> _maintenanceValues = new();
+
+    /// <summary>Reads one value from maintenance_state, or null. Cached after the first read.</summary>
     public string? GetMaintenanceValue(string key)
     {
-        return ExecuteRead<string?>("GetMaintenanceValue", null, conn =>
+        if (_maintenanceValues.TryGetValue(key, out var cached))
+            return cached;
+
+        var ok = false;
+        var value = ExecuteRead<string?>("GetMaintenanceValue", null, conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT value FROM maintenance_state WHERE key = $k";
             cmd.Parameters.AddWithValue("$k", key);
-            return cmd.ExecuteScalar() as string;
+            var v = cmd.ExecuteScalar() as string;
+            ok = true;
+            return v;
         }, debugLog: true);
+
+        if (ok)
+            _maintenanceValues[key] = value;   // a failed read is not cached, so it is retried
+        return value;
     }
 
     /// <summary>Stores one value in maintenance_state.</summary>
@@ -208,6 +221,7 @@ public sealed partial class KaleidoscopeDbService
             cmd.Parameters.AddWithValue("$v", value);
             cmd.Parameters.AddWithValue("$t", DateTime.UtcNow.Ticks);
             cmd.ExecuteNonQuery();
+            _maintenanceValues[key] = value;
         });
     }
 

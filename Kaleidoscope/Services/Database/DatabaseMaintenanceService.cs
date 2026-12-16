@@ -11,8 +11,9 @@ namespace Kaleidoscope.Services.Database;
 /// </summary>
 /// <remarks>
 /// Schedule: the first cycle starts a couple of minutes after the plugin loads, then one runs every hour. A cycle
-/// takes a backup when the newest automatic one is 24 hours old (or when a one-time repair is pending), then runs
-/// the rewrites that are due, then rotates old backups (7 daily + 4 weekly). All work happens on a background
+/// takes a backup when the newest automatic one is 24 hours old, or when a rewrite is due (a pending one-time repair,
+/// or price-history thinning, which runs once a day); it then runs those rewrites and rotates old backups
+/// (7 daily + 4 weekly). All work happens on a background
 /// thread on the backup's own connections or in short write-lock batches, so the game and UI keep running.
 /// </remarks>
 public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
@@ -98,31 +99,73 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
         }
     }
 
-    private void RunCycleCore(CancellationToken ct)
+    private const string ThinningLastRunKey = "thinning:last-run";
+    private const string ThinningSummaryKey = "thinning:summary";
+    private static readonly TimeSpan ThinningInterval = TimeSpan.FromHours(24);
+
+    /// <summary>
+    /// Runs a cycle now that takes a fresh verified backup and thins price history whether or not either is due
+    /// (the Storage tab's "Run Cleanup Now"). Returns the cycle summary, or why nothing ran.
+    /// </summary>
+    public string RunCleanupNow(CancellationToken ct = default)
     {
-        if (string.IsNullOrEmpty(_db.DbPath) || _db.IsCorrupt)
+        if (!_cycleGate.Wait(0))
+            return "Maintenance is already running";
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _cts.Token);
+            RunCycleCore(linked.Token, force: true);
+            return LastCycleSummary ?? "Nothing to do";
+        }
+        finally
+        {
+            _cycleGate.Release();
+        }
+    }
+
+    private void RunCycleCore(CancellationToken ct, bool force = false)
+    {
+        if (string.IsNullOrEmpty(_db.DbPath))
             return;
+        if (_db.IsCorrupt)
+        {
+            LastCycleSummary = $"{DateTime.Now:g}: skipped, the database failed its integrity check";
+            return;
+        }
 
         var pendingRepairs = _repairs.Where(r => _db.GetMaintenanceValue(RepairStateKey(r)) == null).ToList();
+        var lastThinning = _db.GetMaintenanceTime(ThinningLastRunKey);
+        var thinningDue = force || lastThinning == null || DateTime.UtcNow - lastThinning.Value >= ThinningInterval;
 
         var newest = BackupCatalog.NewestAutomatic(_db.ListBackups());
         var backupDue = newest == null || DateTime.UtcNow - newest.TakenUtc >= BackupCatalog.DailyInterval;
-        if (!backupDue && pendingRepairs.Count == 0)
+        if (!backupDue && !thinningDue && pendingRepairs.Count == 0)
             return;
 
         // Data is rewritten only straight after a backup that was verified in this same cycle.
+        // Routine daily thinning rides on the daily backup; a one-time repair gets its own labelled backup.
         var backup = TakeBackup(pendingRepairs.Count > 0 ? BackupCatalog.KindPreMaintenance : BackupCatalog.KindDaily, ct);
         if (!backup.Success)
+        {
+            LastCycleSummary = $"{DateTime.Now:g}: backup failed ({backup.Message}); no cleanup or repair ran";
             return;
+        }
 
         var done = new List<string> { $"verified backup {Path.GetFileName(backup.Path)}" };
 
+        var repairsOk = true;
         foreach (var repair in pendingRepairs)
         {
             ct.ThrowIfCancellationRequested();
             if (!RunRepair(repair, ct, done))
+            {
+                repairsOk = false;
                 break; // Leave later repairs for the next cycle rather than stacking them on a failure.
+            }
         }
+
+        if (thinningDue && repairsOk)
+            RunThinning(ct, done);
 
         var rotated = _db.RotateBackups();
         if (rotated > 0)
@@ -152,6 +195,31 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
             LogService.Error(LogCategory.Database, $"[DbMaintenance] {repair.Name} failed, will retry next cycle: {ex.Message}", ex);
             done.Add($"{repair.Name.ToLowerInvariant()} failed: {ex.Message}");
             return false;
+        }
+    }
+
+    /// <summary>Thins price history by age and records when it ran and what it removed.</summary>
+    private void RunThinning(CancellationToken ct, List<string> done)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            var results = _db.ThinPriceHistory(ct);
+            var summary = string.Join(", ", results.Select(r => $"{r.Table}: {r.RowsDeleted:N0} of {r.RowsExamined:N0} older rows removed"));
+            _db.SetMaintenanceTime(ThinningLastRunKey, DateTime.UtcNow);
+            _db.SetMaintenanceValue(ThinningSummaryKey, $"{DateTime.UtcNow:O} {summary}");
+            LogService.Info(LogCategory.Database,
+                $"[DbMaintenance] Price history thinned in {sw.Elapsed.TotalSeconds:N1}s (7 days full, hourly to 90 days, daily after): {summary}");
+            done.Add("price history thinned: " + summary);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            LogService.Error(LogCategory.Database, $"[DbMaintenance] Price history thinning failed, will retry next cycle: {ex.Message}", ex);
+            done.Add($"price history thinning failed: {ex.Message}");
         }
     }
 

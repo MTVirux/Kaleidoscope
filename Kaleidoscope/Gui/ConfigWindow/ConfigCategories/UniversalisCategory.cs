@@ -246,7 +246,7 @@ public sealed class UniversalisCategory : IConfigCategory
         // Data Retention - reference to Storage category
         ImGui.TextColored(new System.Numerics.Vector4(0.7f, 0.7f, 0.7f, 1f), 
             "Price data retention settings have been moved to the Storage category.");
-        ImGui.TextDisabled($"Current: {settings.RetentionDays} days retention (value history)");
+        ImGui.TextDisabled("Value history: every value for 7 days, hourly to 90 days, daily after that.");
 
         ImGui.Spacing();
 

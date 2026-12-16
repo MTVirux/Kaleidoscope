@@ -82,7 +82,7 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
 
     // Manual retention cleanup state
     private bool _retentionCleanupRunning;
-    private int? _retentionCleanupResult;
+    private string? _retentionCleanupResult;
     private string? _retentionCleanupError;
     private DateTime _retentionCleanupResultTime;
 
@@ -783,22 +783,24 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             return;
         }
 
-        var retentionDays = settings.RetentionDays;
-        ImGui.SetNextItemWidth(100);
-        if (ImGui.InputInt("Days to Retain##RetentionDaysStorage", ref retentionDays, 1, 7))
-        {
-            settings.RetentionDays = Math.Max(1, Math.Min(365, retentionDays));
-            _configService.Save();
-        }
+        ImGui.TextUnformatted("Inventory value history is thinned by age:");
+        ImGui.BulletText("last 7 days: every value kept");
+        ImGui.BulletText("7 to 90 days old: the last value of each hour");
+        ImGui.BulletText("older than 90 days: the last value of each day, kept for good");
         ImGuiHelpers.HelpMarker(
-            "Number of days to keep inventory value history in the database.\n\n" +
-            "• 1-3 days: Minimal storage, limited trend analysis\n" +
-            "• 7 days: Good balance (default)\n" +
-            "• 30+ days: Extended history, larger database\n\n" +
-            "This setting only covers inventory value history. Sale records are pruned to the " +
-            "sale value window (Universalis settings), keeping the newest 5 per item and world, " +
-            "and current prices are always kept as live state.\n\n" +
-            "Older history is automatically deleted during cleanup.", sameLine: true, wrapMultiplier: 25f);
+            "Covers the inventory value series written after market sales and the 15-minute value totals. " +
+            "Thinning runs once a day in the background, right after the daily verified backup, so the data " +
+            "as it was before each cleanup is always in a backup.\n\n" +
+            "Sale records are pruned separately to the sale value window (Universalis settings), keeping the " +
+            "newest 5 per item and world. Space freed by thinning is returned to disk by the automatic compaction " +
+            "on the next start.", sameLine: true, wrapMultiplier: 25f);
+
+        if (_currencyTrackerService.DbService.GetMaintenanceValue("thinning:summary") is { } lastThinning)
+        {
+            ImGui.PushTextWrapPos(ImGui.GetContentRegionAvail().X);
+            ImGui.TextDisabled($"Last thinning: {lastThinning}");
+            ImGui.PopTextWrapPos();
+        }
 
         // Cleanup interval
         var cleanupInterval = settings.CleanupIntervalMinutes;
@@ -809,12 +811,11 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             _configService.Save();
         }
         ImGuiHelpers.HelpMarker(
-            "How often to run automatic database cleanup.\n\n" +
+            "How often old sale records are pruned.\n\n" +
             "• 15 minutes: Aggressive, keeps size consistent\n" +
             "• 60 minutes: Good balance (default)\n" +
             "• 240+ minutes: Less overhead, temporary size growth\n\n" +
-            "Lower values may impact performance during cleanup.\n" +
-            "Higher values allow database to grow between cleanups.", sameLine: true, wrapMultiplier: 25f);
+            "Value history thinning runs once a day regardless of this setting.", sameLine: true, wrapMultiplier: 25f);
 
         ImGui.Spacing();
         ImGui.Separator();
@@ -832,8 +833,7 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             {
                 try
                 {
-                    var deleted = await _priceTrackingService!.TriggerCleanupAsync();
-                    _retentionCleanupResult = deleted;
+                    _retentionCleanupResult = await _priceTrackingService!.TriggerCleanupAsync();
                     _retentionCleanupResultTime = DateTime.Now;
                 }
                 catch (Exception ex)
@@ -850,18 +850,16 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         if (!canRun) ImGui.EndDisabled();
         ImGui.SameLine();
         ImGuiHelpers.HelpMarker(
-            "Immediately deletes inventory value history older than the configured retention period, " +
-            "and sale records older than the sale value window.\n\n" +
-            "This is the same operation that runs automatically on the configured interval.", sameLine: true, wrapMultiplier: 25f);
+            "Prunes sale records older than the sale value window, then takes a verified backup and thins " +
+            "inventory value history by age (the same thinning that runs daily). Can take a few minutes the " +
+            "first time on a large database; the plugin keeps working meanwhile.", sameLine: true, wrapMultiplier: 25f);
 
         // Show result/error for a few seconds
-        if (_retentionCleanupResult.HasValue && (DateTime.Now - _retentionCleanupResultTime).TotalSeconds < 8)
+        if (_retentionCleanupResult != null && (DateTime.Now - _retentionCleanupResultTime).TotalSeconds < 30)
         {
-            ImGui.SameLine();
-            var msg = _retentionCleanupResult.Value > 0
-                ? $"Deleted {_retentionCleanupResult.Value} records."
-                : "No records to clean up.";
-            ImGui.TextColored(new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f), msg);
+            ImGui.PushTextWrapPos(ImGui.GetContentRegionAvail().X);
+            ImGui.TextColored(new System.Numerics.Vector4(0.4f, 1f, 0.4f, 1f), _retentionCleanupResult);
+            ImGui.PopTextWrapPos();
         }
         else if (_retentionCleanupError != null && (DateTime.Now - _retentionCleanupResultTime).TotalSeconds < 8)
         {

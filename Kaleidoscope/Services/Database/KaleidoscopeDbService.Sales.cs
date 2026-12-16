@@ -308,32 +308,6 @@ public sealed partial class KaleidoscopeDbService
         });
     }
 
-    public int CleanupOldPriceData(int retentionDays)
-    {
-        return ExecuteWrite("CleanupOldPriceData", 0, conn =>
-        {
-            var cutoffTicks = DateTime.UtcNow.AddDays(-retentionDays).Ticks;
-            var totalDeleted = 0;
-
-            RunInTransaction(tx =>
-            {
-                using var cmd = conn.CreateCommand();
-                cmd.Transaction = tx;
-                cmd.Parameters.AddWithValue("$cutoff", cutoffTicks);
-
-                cmd.CommandText = "DELETE FROM inventory_value_history WHERE timestamp < $cutoff";
-                totalDeleted += cmd.ExecuteNonQuery();
-            });
-
-            if (totalDeleted > 0)
-            {
-                LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Cleaned up {totalDeleted} old inventory value records");
-            }
-
-            return totalDeleted;
-        });
-    }
-
     /// <summary>
     /// Deletes sales older than <paramref name="maxAge"/>, always keeping the newest
     /// <see cref="StorageSql.SaleMinKeep"/> per (item, world, hq). Returns the number of rows deleted.

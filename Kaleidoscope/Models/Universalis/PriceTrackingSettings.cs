@@ -23,7 +23,10 @@ public sealed class PriceTrackingSettings
     /// <summary>Whether price tracking is enabled.</summary>
     public bool Enabled { get; set; } = false;
 
-    /// <summary>Number of days to retain inventory value history.</summary>
+    /// <summary>
+    /// No longer used: value history is thinned by fixed age tiers (see HistoryThinning) instead of deleted after
+    /// this many days. Kept so existing configuration files still load.
+    /// </summary>
     public int RetentionDays { get; set; } = 7;
 
     /// <summary>Scope mode for which worlds/DCs to track.</summary>
