@@ -361,6 +361,11 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
         _cacheSizeKb = cacheSizeMb * 1024;
         EnsureConnection();
 
+        // A failed schema upgrade stops the plugin from starting rather than letting it run against a database it
+        // could not upgrade. The step was rolled back, and the next start retries it.
+        if (_schemaFailure != null)
+            throw new InvalidOperationException(_schemaFailure);
+
         // No integrity check here: it took 30-70 s on a large file, ran again in the startup tests, and blocked
         // every read while it ran. DatabaseMaintenanceService runs it in the background on its own connection,
         // weekly or after an unclean shutdown, which this marker detects (it is removed on a clean Dispose).
@@ -389,10 +394,12 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
         if (string.IsNullOrEmpty(_dbPath)) return;
         if (_repairing) return; // Don't reopen while RepairDatabase is doing file operations
         if (_disposed) return; // Never reopen after shutdown
+        if (_schemaFailure != null) return; // Schema setup or an upgrade failed: stay closed this session
 
         lock (_writeLock)
         {
             if (_connection != null) return;
+            if (_schemaFailure != null) return;
             if (_repairing) return; // Re-check after acquiring lock
             if (_disposed) return;
 
@@ -462,7 +469,24 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
                     busyCmd.ExecuteNonQuery();
                 }
 
-                EnsureSchema();
+                try
+                {
+                    EnsureSchema();
+                }
+                catch (Exception ex)
+                {
+                    _schemaFailure = ex.Message;
+                    LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Database left closed: {ex.Message}", ex);
+                    var failed = _connection;
+                    _connection = null;
+                    try
+                    {
+                        failed.Dispose();
+                        SqliteConnection.ClearPool(failed);   // release the file handle, not just return it to the pool
+                    }
+                    catch { /* closing is best effort */ }
+                    return;
+                }
 
                 StartupStorageMaintenance();
 
@@ -608,119 +632,55 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
     }
 
     /// <summary>
-    /// Current schema version. Increment this whenever a new migration is added.
-    /// </summary>
-    private const int CurrentSchemaVersion = 9; // 1=base, 2=last_sale, 3=value_items, 4=display_name, 5=color, 6=unified_resources, 7=drop_legacy_tables, 8=storage_optimization, 9=drop_cosmopouch
-
-    /// <summary>
-    /// Runs database migrations for schema updates.
-    /// Uses a schema_version table to skip already-applied migrations on startup.
+    /// Brings the schema up to <see cref="SchemaMigrator.CurrentVersion"/>. Each step commits together with its version
+    /// bump, so a failed step is rolled back completely and the next start retries it. On a database that holds data,
+    /// a verified pre-migration backup is taken first, and nothing is changed if it fails. Any failure throws, and
+    /// EnsureConnection then keeps the database closed for this session instead of carrying on half-upgraded.
     /// </summary>
     private void RunMigrations()
     {
-        if (_connection == null) return;
-
-        try
+        var conn = _connection!;
+        var version = SchemaMigrator.ReadVersion(conn);
+        var pending = SchemaMigrator.Pending(version);
+        if (pending.Count == 0)
         {
-            using (var createCmd = _connection.CreateCommand())
-            {
-                createCmd.CommandText = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)";
-                createCmd.ExecuteNonQuery();
-            }
-
-            int currentVersion = 0;
-            using (var readCmd = _connection.CreateCommand())
-            {
-                readCmd.CommandText = "SELECT version FROM schema_version LIMIT 1";
-                var result = readCmd.ExecuteScalar();
-                if (result != null && result != DBNull.Value)
-                    currentVersion = Convert.ToInt32(result);
-            }
-
-            if (currentVersion >= CurrentSchemaVersion)
-            {
-                LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Schema is up to date (version {currentVersion})");
-                return;
-            }
-
-            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Running migrations from version {currentVersion} to {CurrentSchemaVersion}");
-
-            if (currentVersion < 2)
-            {
-                AddColumnIfMissing("item_prices", "last_sale_nq", "last_sale_nq INTEGER NOT NULL DEFAULT 0");
-                AddColumnIfMissing("item_prices", "last_sale_hq", "last_sale_hq INTEGER NOT NULL DEFAULT 0");
-            }
-            if (currentVersion < 3) MigrateAddInventoryValueItemsTable();
-            if (currentVersion < 4) AddColumnIfMissing("character_names", "display_name", "display_name TEXT");
-            if (currentVersion < 5) AddColumnIfMissing("character_names", "time_series_color", "time_series_color INTEGER");
-            if (currentVersion < 6) MigrateAddUnifiedResources();
-            if (currentVersion < 7) MigrateDropLegacyTables();
-            if (currentVersion < 8) MigrateStorageOptimization();
-            if (currentVersion < 9) MigrateDropCosmopouch();
-
-            using (var updateCmd = _connection.CreateCommand())
-            {
-                updateCmd.CommandText = currentVersion == 0
-                    ? $"INSERT INTO schema_version (version) VALUES ({CurrentSchemaVersion})"
-                    : $"UPDATE schema_version SET version = {CurrentSchemaVersion}";
-                updateCmd.ExecuteNonQuery();
-            }
-
-            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Migrations complete, schema now at version {CurrentSchemaVersion}");
+            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Schema is up to date (version {version})");
+            return;
         }
-        catch (Exception ex)
+
+        if (_reopeningAfterRepair)
         {
-            LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Migration failed: {ex.Message}", ex);
+            // RepairDatabase holds the backup gate and has kept the damaged original next to the recovered file.
+            LogService.Info(LogCategory.Database, "[KaleidoscopeDb] Upgrading the recovered database; the original is kept by the repair");
         }
+        else if (SchemaMigrator.HasUserData(conn))
+        {
+            var backup = CreateBackup(BackupCatalog.KindPreMigration);
+            if (!backup.Success)
+            {
+                throw new InvalidOperationException(
+                    $"The database needs an upgrade (version {version} to {SchemaMigrator.CurrentVersion}) and the verified backup "
+                  + $"taken before it failed: {backup.Message}. Nothing was changed. Free some disk space or check the log, then reload the plugin.");
+            }
+            RotateBackups();
+        }
+
+        LogService.Info(LogCategory.Database,
+            $"[KaleidoscopeDb] Upgrading database schema from version {version} to {SchemaMigrator.CurrentVersion} ({pending.Count} step(s))");
+        SchemaMigrator.Run(conn, onApplied: (step, summary) =>
+            LogService.Info(LogCategory.Database,
+                $"[KaleidoscopeDb] Migration v{step.Version} ({step.Description}) committed{(summary == null ? "" : ": " + summary)}"));
     }
+
+    /// <summary>Set while RepairDatabase reopens the recovered file (see <see cref="RunMigrations"/>).</summary>
+    private bool _reopeningAfterRepair;
 
     /// <summary>
-    /// Adds <paramref name="column"/> to <paramref name="table"/> via ALTER TABLE if it is not
-    /// already present. Idempotent — reused by the column-adding migrations.
+    /// Why the database was not opened this session: the schema could not be created or upgraded. Once set, the
+    /// connection stays closed, so nothing runs against a half-upgraded schema; the plugin's start fails with it.
     /// </summary>
-    private void AddColumnIfMissing(string table, string column, string columnDdl)
-    {
-        if (_connection == null) return;
-
-        bool hasColumn = false;
-        using (var checkCmd = _connection.CreateCommand())
-        {
-            checkCmd.CommandText = $"PRAGMA table_info({table})";
-            using var reader = checkCmd.ExecuteReader();
-            while (reader.Read())
-            {
-                if (reader.GetString(1) == column) { hasColumn = true; break; }
-            }
-        }
-
-        if (!hasColumn)
-        {
-            using var alterCmd = _connection.CreateCommand();
-            alterCmd.CommandText = $"ALTER TABLE {table} ADD COLUMN {columnDdl}";
-            alterCmd.ExecuteNonQuery();
-            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Migration: Added {column} column to {table}");
-        }
-    }
-
-    private void MigrateAddInventoryValueItemsTable()
-    {
-        // v8 drops inventory_value_items; creating it for v3 upgraders is pointless.
-    }
-
-    /// <summary>
-    /// Migration v6: backfill from legacy inventory_cache/inventory_items and series/points
-    /// into the new resources/resource_history tables. The DDL itself runs unconditionally
-    /// via ApplyResourcesSchema() before this method (CREATE IF NOT EXISTS) — this method
-    /// only handles the data backfill. Tasks 13-15 add the actual backfill SQL; this stub
-    /// is a no-op so the version bump can happen while migration content is built up.
-    /// </summary>
-    private void MigrateAddUnifiedResources()
-    {
-        BackfillResourcesFromInventoryItems();
-        BackfillGilRowsFromInventoryCache();
-        BackfillResourceHistoryFromSeries();
-        LogService.Debug(LogCategory.Database, "[Migration v6] Unified resources backfill complete");
-    }
+    public string? SchemaFailure => _schemaFailure;
+    private volatile string? _schemaFailure;
 
 
     public void Dispose()

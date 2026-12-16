@@ -301,13 +301,20 @@ public sealed partial class KaleidoscopeDbService
     /// </summary>
     private void ReopenAfterRepair()
     {
-        // Allow connections to be reopened again, then reopen.
+        // Allow connections to be reopened again, then reopen (which also brings the schema up to date).
         _repairing = false;
-        EnsureConnection();
+        _reopeningAfterRepair = true;
+        try
+        {
+            EnsureConnection();
+        }
+        finally
+        {
+            _reopeningAfterRepair = false;
+        }
 
-        // Run migrations on the recovered database
-        if (_connection != null)
-            RunMigrations();
+        if (_schemaFailure != null)
+            throw new InvalidOperationException(_schemaFailure);
 
         // Reset corruption flag after successful repair
         _isCorrupt = false;
