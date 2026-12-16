@@ -12,11 +12,11 @@ namespace Kaleidoscope.Services.Resources;
 public sealed partial class ResourceDbWriter : IRequiredService
 {
     /// <summary>
-    /// Production DI constructor. Resolves the writer connection from the db service;
-    /// throws if the connection is not yet open (forces correct service init ordering).
+    /// Production DI constructor. Looks the writer connection up on every flush (it is replaced when a repair
+    /// reopens the database) and shares the db service's write lock.
     /// </summary>
     public ResourceDbWriter(KaleidoscopeDbService db)
-        : this(db.GetWriterConnection() ?? throw new InvalidOperationException("KaleidoscopeDb writer connection not open"), db.WriteLock)
+        : this(db.GetWriterConnection, db.WriteLock)
     {
     }
 }

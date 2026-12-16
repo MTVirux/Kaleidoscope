@@ -35,6 +35,7 @@
     <Compile Include="..\Kaleidoscope\Services\Database\DatabaseBackup.cs" />
     <Compile Include="..\Kaleidoscope\Services\Database\DataRepairs.cs" />
     <Compile Include="..\Kaleidoscope\Services\Database\HistoryRange.cs" />
+    <Compile Include="..\Kaleidoscope\Services\Database\RecoveryCopier.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\SourceTagSink.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\ResourceObservationService.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\LoadedContainerSet.cs" />

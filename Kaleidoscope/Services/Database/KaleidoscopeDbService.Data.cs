@@ -463,7 +463,13 @@ public sealed partial class KaleidoscopeDbService
                     {
                         using var deleteCmd = conn.CreateCommand();
                         deleteCmd.Transaction = migrationTx;
-                        deleteCmd.CommandText = "DELETE FROM character_names WHERE character_id = $c";
+                        // Only the game name is invalid: keep the row when the user gave the character a display
+                        // name or a colour (deleting it ran on every startup and wiped those), and clear the name
+                        // so the next valid capture sets it again.
+                        deleteCmd.CommandText = @"
+                            DELETE FROM character_names
+                            WHERE character_id = $c AND display_name IS NULL AND time_series_color IS NULL;
+                            UPDATE character_names SET name = NULL WHERE character_id = $c;";
                         deleteCmd.Parameters.AddWithValue("$c", cid);
                         deleteCmd.ExecuteNonQuery();
                     }

@@ -105,16 +105,6 @@ CREATE TABLE IF NOT EXISTS owner_names (
     }
 
     /// <summary>
-    /// Construct the ResourceDbWriter for production use against this DB service's
-    /// writer connection. Returns null if the connection isn't open yet (caller must defer).
-    /// </summary>
-    public ResourceDbWriter? CreateResourceDbWriter()
-    {
-        if (_connection == null) return null;
-        return new ResourceDbWriter(_connection);
-    }
-
-    /// <summary>
     /// Migration v7: drop the legacy inventory_cache, inventory_items, series, and points
     /// tables. Phase 2 disabled all writers to these tables; Phase 3 removes them entirely.
     /// VACUUMs after the drop to reclaim disk space.

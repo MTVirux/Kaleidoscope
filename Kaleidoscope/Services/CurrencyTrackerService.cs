@@ -664,12 +664,19 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
     {
         _inventoryChangeService.OnValuesChanged -= OnValuesChanged;
 
-        _cts.Cancel();
-        _sampleQueue.Writer.Complete();
+        // Let the worker write what is already queued (it exits once the completed queue is empty); cancelling
+        // first, as this used to, threw the queued samples away on every unload.
+        _sampleQueue.Writer.TryComplete();
 
         try
         {
-            _backgroundWorker.Wait(TimeSpan.FromSeconds(2));
+            if (!_backgroundWorker.Wait(TimeSpan.FromSeconds(5)))
+            {
+                LogService.Warning(LogCategory.CurrencyTracker,
+                    $"[CurrencyTrackerService] {_sampleQueue.Reader.Count} queued sample(s) not written before unload");
+                _cts.Cancel();
+                _backgroundWorker.Wait(TimeSpan.FromSeconds(1));
+            }
         }
         catch (AggregateException) { /* Expected if task was canceled */ }
         catch (Exception ex)
@@ -677,7 +684,8 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
             LogService.Debug(LogCategory.CurrencyTracker, $"[CurrencyTrackerService] Background worker shutdown error: {ex.Message}");
         }
 
-        _cts.Dispose();
+        if (_backgroundWorker.IsCompleted)
+            _cts.Dispose();
     }
 }
 

@@ -167,9 +167,17 @@ public sealed partial class KaleidoscopeDbService
                 DeleteFileQuiet(recoveredPath + "-wal");
                 DeleteFileQuiet(recoveredPath + "-shm");
 
-                // If original was moved, move it back
+                // If the original was moved aside, move it back together with its WAL: the WAL holds committed
+                // transactions, and reopening the file without it would silently drop them.
                 if (!File.Exists(_dbPath) && File.Exists(corruptBackupPath))
+                {
                     File.Move(corruptBackupPath, _dbPath);
+                    foreach (var suffix in new[] { "-wal", "-shm" })
+                    {
+                        if (File.Exists(corruptBackupPath + suffix) && !File.Exists(_dbPath + suffix))
+                            File.Move(corruptBackupPath + suffix, _dbPath + suffix);
+                    }
+                }
 
                 _repairing = false;
                 EnsureConnection();
@@ -242,160 +250,13 @@ public sealed partial class KaleidoscopeDbService
     }
 
     /// <summary>
-    /// Opens the (corrupt) source database read-only and copies every salvageable table, row, and
-    /// index into a fresh recovery database at <paramref name="destPath"/>. Individual corrupt rows
-    /// are skipped. Returns (tablesRecovered, tablesFailed, details).
+    /// Copies every readable row of the (corrupt) source database into a fresh recovery database at
+    /// <paramref name="destPath"/>. Unreadable rows are skipped; rows read before and after them are kept.
     /// </summary>
-    private (int TablesRecovered, int TablesFailed, string Details) CopyRecoveredDatabase(string sourcePath, string destPath)
+    private static (int TablesRecovered, int TablesFailed, string Details) CopyRecoveredDatabase(string sourcePath, string destPath)
     {
-        // Pooling=false ensures Close()/Dispose() immediately releases OS file handles
-        // instead of returning them to the connection pool. This is critical —
-        // without it, File.Move/Delete below will fail with "file in use" on Windows.
-        var oldCsb = new SqliteConnectionStringBuilder
-        {
-            DataSource = sourcePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false
-        };
-
-        var newCsb = new SqliteConnectionStringBuilder
-        {
-            DataSource = destPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Pooling = false
-        };
-
-        int tablesRecovered = 0;
-        int tablesFailed = 0;
-        var details = new StringBuilder();
-
-        using (var oldConn = new SqliteConnection(oldCsb.ToString()))
-        using (var newConn = new SqliteConnection(newCsb.ToString()))
-        {
-            oldConn.Open();
-            newConn.Open();
-
-                // Set PRAGMAs on the new database
-                ExecutePragma(newConn, "PRAGMA journal_mode = WAL");
-                ExecutePragma(newConn, "PRAGMA foreign_keys = OFF"); // OFF during recovery to avoid FK ordering issues
-
-                // Get all table schemas from the old database
-                var tables = new List<(string Name, string Sql)>();
-                using (var cmd = oldConn.CreateCommand())
-                {
-                    cmd.CommandText = "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name";
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                    {
-                        var name = reader.GetString(0);
-                        var sql = reader.IsDBNull(1) ? null : reader.GetString(1);
-                        if (sql != null)
-                            tables.Add((name, sql));
-                    }
-                }
-
-                // Get all index schemas
-                var indexes = new List<string>();
-                using (var cmd = oldConn.CreateCommand())
-                {
-                    cmd.CommandText = "SELECT sql FROM sqlite_master WHERE type='index' AND sql IS NOT NULL";
-                    using var reader = cmd.ExecuteReader();
-                    while (reader.Read())
-                        indexes.Add(reader.GetString(0));
-                }
-
-                // Create tables in new database
-                foreach (var (name, sql) in tables)
-                {
-                    try
-                    {
-                        using var createCmd = newConn.CreateCommand();
-                        createCmd.CommandText = sql;
-                        createCmd.ExecuteNonQuery();
-                    }
-                    catch (Exception ex)
-                    {
-                        details.AppendLine($"Failed to create table {name}: {ex.Message}");
-                    }
-                }
-
-                // Copy data table by table
-                foreach (var (name, _) in tables)
-                {
-                    try
-                    {
-                        long rowsCopied = 0;
-
-                        using var selectCmd = oldConn.CreateCommand();
-                        selectCmd.CommandText = $"SELECT * FROM [{name}]";
-                        using var reader = selectCmd.ExecuteReader();
-
-                        // Build INSERT statement from column metadata
-                        var columns = new List<string>();
-                        for (int i = 0; i < reader.FieldCount; i++)
-                            columns.Add(reader.GetName(i));
-
-                        var columnList = string.Join(", ", columns.Select(c => $"[{c}]"));
-                        var paramList = string.Join(", ", columns.Select((_, i) => $"$p{i}"));
-
-                        using var transaction = newConn.BeginTransaction();
-                        while (reader.Read())
-                        {
-                            try
-                            {
-                                using var insertCmd = newConn.CreateCommand();
-                                insertCmd.Transaction = transaction;
-                                insertCmd.CommandText = $"INSERT OR IGNORE INTO [{name}] ({columnList}) VALUES ({paramList})";
-
-                                for (int i = 0; i < reader.FieldCount; i++)
-                                    insertCmd.Parameters.AddWithValue($"$p{i}", reader.IsDBNull(i) ? DBNull.Value : reader.GetValue(i));
-
-                                insertCmd.ExecuteNonQuery();
-                                rowsCopied++;
-                            }
-                            catch
-                            {
-                                // Skip individual corrupt rows
-                            }
-                        }
-                        transaction.Commit();
-
-                        details.AppendLine($"  {name}: {rowsCopied} rows recovered");
-                        tablesRecovered++;
-                    }
-                    catch (Exception ex)
-                    {
-                        details.AppendLine($"  {name}: FAILED — {ex.Message}");
-                        tablesFailed++;
-                    }
-                }
-
-                // Recreate indexes
-                foreach (var indexSql in indexes)
-                {
-                    try
-                    {
-                        using var idxCmd = newConn.CreateCommand();
-                        idxCmd.CommandText = indexSql;
-                        idxCmd.ExecuteNonQuery();
-                    }
-                    catch { /* best effort */ }
-                }
-
-                // Re-enable foreign keys
-                ExecutePragma(newConn, "PRAGMA foreign_keys = ON");
-
-                // Checkpoint WAL into the recovery file so it's a single self-contained DB.
-                // This avoids needing to move WAL/SHM files during the swap.
-                ExecutePragma(newConn, "PRAGMA wal_checkpoint(TRUNCATE)");
-
-                // Explicitly close connections. With Pooling=false (set above), this
-                // immediately releases the native SQLite handles and OS file locks.
-                newConn.Close();
-                oldConn.Close();
-            }
-
-            return (tablesRecovered, tablesFailed, details.ToString());
+        var report = RecoveryCopier.Copy(sourcePath, destPath);
+        return (report.TablesRecovered, report.TablesFailed, report.Details);
     }
 
     /// <summary>
@@ -439,13 +300,6 @@ public sealed partial class KaleidoscopeDbService
 
         // Reset corruption flag after successful repair
         _isCorrupt = false;
-    }
-
-    private static void ExecutePragma(SqliteConnection conn, string pragma)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = pragma;
-        cmd.ExecuteNonQuery();
     }
 
     /// <summary>
