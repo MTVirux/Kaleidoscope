@@ -34,7 +34,28 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
     private DateTime _lastValueSnapshot = DateTime.MinValue;
 
     private DateTime _lastEventDrivenValueSample = DateTime.MinValue;
-    private volatile bool _pendingValueRecalc = false;
+
+    // Items sold since the last event-driven recalculation. Only characters holding one of these
+    // are revalued, instead of every character on every sale.
+    private readonly ConcurrentDictionary<int, byte> _pendingValueRecalcItems = new();
+    private int _valueRecalcRunning;
+
+    // Subscriptions follow the tracking scope: the signature of the applied settings is compared
+    // once a second on the framework thread and the channels are re-sent only when it changes.
+    private string? _appliedSubscriptionSignature;
+    private DateTime _lastSubscriptionCheck = DateTime.MinValue;
+    private const int SubscriptionCheckIntervalMs = 1000;
+
+    // Worlds in the tracking scope, resolved when subscriptions are applied. Null means every world.
+    private volatile HashSet<int>? _scopeWorldIds = new();
+
+    // Caches keyed by (item, world) are trimmed on this interval: entries for worlds outside the
+    // scope are dropped, then the oldest entries go once a cache exceeds its cap.
+    private DateTime _lastCacheTrim = DateTime.UtcNow;
+    private const int CacheTrimIntervalMinutes = 5;
+    private const int MaxPriceCacheEntries = 100_000;
+    private const int MaxRecentSalesCacheEntries = 100_000;
+    private const int MaxLastSalePriceCacheEntries = 100_000;
 
     private readonly ConcurrentDictionary<(int itemId, int worldId), (int minNq, int minHq, DateTime updated)> _priceCache = new();
 
@@ -182,9 +203,9 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
             LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] InitializeAsync - Settings.Enabled = {Settings.Enabled}");
             if (Settings.Enabled)
             {
+                // Channels are applied from the framework tick once the scope is known (SyncSubscriptions).
                 LogService.Debug(LogCategory.PriceTracking, "[PriceTracking] InitializeAsync - starting WebSocket");
                 await _webSocketService.StartAsync();
-                await _webSocketService.SubscribeToAllAsync();
 
                 await _listingsService.InitializeAsync(_worldDataProvider.WorldData, _worldDataProvider.MarketableItems);
 
@@ -240,18 +261,47 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
 
         var now = DateTime.UtcNow;
 
-        // Event-driven value sampling (triggered by price updates or inventory changes)
-        var recalcIntervalMs = Settings.ValueRecalcOnEveryUpdate ? 0 : Math.Max(50, Settings.ValueRecalcIntervalMs);
-        if (_pendingValueRecalc &&
-            (now - _lastEventDrivenValueSample).TotalMilliseconds >= recalcIntervalMs &&
-            Settings.Enabled)
+        if ((now - _lastSubscriptionCheck).TotalMilliseconds >= SubscriptionCheckIntervalMs)
         {
-            _pendingValueRecalc = false;
+            _lastSubscriptionCheck = now;
+            SyncSubscriptions();
+        }
+
+        // Event-driven value sampling, triggered by sales. Only characters holding a sold item are
+        // revalued. Skipped while the previous run is still going; its items stay pending.
+        var recalcIntervalMs = Settings.ValueRecalcOnEveryUpdate ? 0 : Math.Max(50, Settings.ValueRecalcIntervalMs);
+        if (!_pendingValueRecalcItems.IsEmpty &&
+            (now - _lastEventDrivenValueSample).TotalMilliseconds >= recalcIntervalMs &&
+            Settings.Enabled &&
+            Interlocked.CompareExchange(ref _valueRecalcRunning, 1, 0) == 0)
+        {
             _lastEventDrivenValueSample = now;
             _ = Task.Run(async () =>
             {
-                try { await _inventoryValuationService.TakeEventDrivenValueSnapshotsAsync(); }
+                try
+                {
+                    var soldItemIds = new List<int>();
+                    foreach (var itemId in _pendingValueRecalcItems.Keys)
+                    {
+                        if (_pendingValueRecalcItems.TryRemove(itemId, out _))
+                            soldItemIds.Add(itemId);
+                    }
+
+                    if (soldItemIds.Count > 0)
+                        await _inventoryValuationService.TakeEventDrivenValueSnapshotsAsync(soldItemIds);
+                }
                 catch (Exception ex) { LogService.Error(LogCategory.PriceTracking, $"[PriceTracking] Event-driven value snapshot failed: {ex.Message}"); }
+                finally { Interlocked.Exchange(ref _valueRecalcRunning, 0); }
+            });
+        }
+
+        if ((now - _lastCacheTrim).TotalMinutes >= CacheTrimIntervalMinutes)
+        {
+            _lastCacheTrim = now;
+            _ = Task.Run(() =>
+            {
+                try { TrimCaches(); }
+                catch (Exception ex) { LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Cache trim failed: {ex.Message}"); }
             });
         }
 
@@ -589,9 +639,9 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                     }
 
                     // (Sales are what we use for inventory valuation)
-                    if (sales.Count > 0)
+                    foreach (var w in sales)
                     {
-                        _pendingValueRecalc = true;
+                        _pendingValueRecalcItems.TryAdd(w.ItemId, 0);
                     }
                 }
                 catch (Exception ex)
@@ -616,42 +666,158 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
 
     private bool IsWorldInScope(int worldId)
     {
-        var settings = Settings;
-        var worldData = _worldDataProvider.WorldData;
+        var scope = _scopeWorldIds;
+        return scope == null || scope.Contains(worldId);
+    }
 
+    /// <summary>
+    /// Resolves the tracking scope to concrete worlds. Returns null for "every world" (All mode).
+    /// Data Center and Region scopes resolve to an empty set until world data has loaded.
+    /// </summary>
+    private static HashSet<int>? ResolveScopeWorldIds(PriceTrackingSettings settings, UniversalisWorldData? worldData)
+    {
         switch (settings.ScopeMode)
         {
             case PriceTrackingScopeMode.All:
-                return true;
+                return null;
 
             case PriceTrackingScopeMode.ByWorld:
-                return settings.SelectedWorldIds.Contains(worldId);
+                return new HashSet<int>(settings.SelectedWorldIds);
 
             case PriceTrackingScopeMode.ByDataCenter:
-                if (worldData == null) return true;
-                var worldName = worldData.GetWorldName(worldId);
-                if (worldName == null) return true;
+            {
+                var worlds = new HashSet<int>();
+                if (worldData == null) return worlds;
                 foreach (var dcName in settings.SelectedDataCenters)
-                {
-                    var dc = worldData.DataCenters.FirstOrDefault(d => d.Name == dcName);
-                    if (dc?.Worlds?.Contains(worldId) == true) return true;
-                }
-                return false;
+                    worlds.UnionWith(worldData.GetWorldIdsForDataCenter(dcName));
+                return worlds;
+            }
 
             case PriceTrackingScopeMode.ByRegion:
-                if (worldData == null) return true;
+            {
+                var worlds = new HashSet<int>();
+                if (worldData == null) return worlds;
                 foreach (var regionName in settings.SelectedRegions)
-                {
-                    foreach (var dc in worldData.GetDataCentersForRegion(regionName))
-                    {
-                        if (dc.Worlds?.Contains(worldId) == true) return true;
-                    }
-                }
-                return false;
+                    worlds.UnionWith(worldData.GetWorldIdsForRegion(regionName));
+                return worlds;
+            }
 
             default:
-                return true;
+                return null;
         }
+    }
+
+    /// <summary>
+    /// Re-applies the WebSocket subscriptions when the scope, the enabled channels or the world
+    /// data changed. World, Data Center and Region scopes subscribe per world, so the server only
+    /// sends updates for tracked worlds instead of every world's. Runs on the framework thread,
+    /// where the settings are edited; the network sends happen off-thread.
+    /// </summary>
+    private void SyncSubscriptions()
+    {
+        var settings = Settings;
+        if (!settings.Enabled)
+            return;
+
+        var worldData = _worldDataProvider.WorldData;
+        var signature = BuildSubscriptionSignature(settings, worldData);
+        if (signature == _appliedSubscriptionSignature)
+            return;
+        _appliedSubscriptionSignature = signature;
+
+        var scopeWorlds = ResolveScopeWorldIds(settings, worldData);
+        _scopeWorldIds = scopeWorlds;
+        _listingsService.SetScopeWorlds(scopeWorlds);
+
+        var channels = UniversalisWebSocketService.BuildChannels(settings, scopeWorlds);
+        LogService.Debug(LogCategory.PriceTracking,
+            $"[PriceTracking] Tracking scope {settings.ScopeMode}: {(scopeWorlds == null ? "all worlds" : $"{scopeWorlds.Count} world(s)")}, {channels.Count} channel(s)");
+
+        _ = Task.Run(async () =>
+        {
+            try { await _webSocketService.SetSubscriptionsAsync(channels); }
+            catch (Exception ex) { LogService.Warning(LogCategory.PriceTracking, $"[PriceTracking] Updating subscriptions failed: {ex.Message}"); }
+        });
+    }
+
+    private static string BuildSubscriptionSignature(PriceTrackingSettings settings, UniversalisWorldData? worldData)
+    {
+        var sb = new StringBuilder();
+        sb.Append((int)settings.ScopeMode)
+            .Append(settings.SubscribeListingsAdd ? 'a' : '-')
+            .Append(settings.SubscribeListingsRemove ? 'r' : '-')
+            .Append(settings.SubscribeSalesAdd ? 's' : '-')
+            .Append('|').Append(worldData == null ? 0 : System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(worldData));
+
+        switch (settings.ScopeMode)
+        {
+            case PriceTrackingScopeMode.ByWorld:
+                foreach (var id in settings.SelectedWorldIds.OrderBy(id => id)) sb.Append('|').Append(id);
+                break;
+            case PriceTrackingScopeMode.ByDataCenter:
+                foreach (var dc in settings.SelectedDataCenters.OrderBy(n => n, StringComparer.Ordinal)) sb.Append('|').Append(dc);
+                break;
+            case PriceTrackingScopeMode.ByRegion:
+                foreach (var region in settings.SelectedRegions.OrderBy(n => n, StringComparer.Ordinal)) sb.Append('|').Append(region);
+                break;
+        }
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Keeps the (item, world) caches bounded: drops worlds that left the tracking scope, then the
+    /// least recently updated entries once a cache is over its cap.
+    /// </summary>
+    private void TrimCaches()
+    {
+        if (_disposed) return;
+
+        var scope = _scopeWorldIds;
+        var removed = 0;
+
+        if (scope != null)
+        {
+            foreach (var key in _priceCache.Keys)
+                if (!scope.Contains(key.worldId) && _priceCache.TryRemove(key, out _)) removed++;
+            foreach (var key in _recentSalesCache.Keys)
+                if (!scope.Contains(key.worldId) && _recentSalesCache.TryRemove(key, out _)) removed++;
+        }
+
+        removed += TrimOldest(_priceCache, MaxPriceCacheEntries, v => v.updated);
+        removed += TrimOldest(_recentSalesCache, MaxRecentSalesCacheEntries, v => v.LastUpdated);
+
+        // Keyed by (item, quality) only, so bounded by the item count; the cap is a safety net.
+        if (_lastSalePriceCache.Count > MaxLastSalePriceCacheEntries)
+        {
+            removed += _lastSalePriceCache.Count;
+            _lastSalePriceCache.Clear();
+        }
+
+        removed += _listingsService.TrimCache();
+        removed += _salePriceCacheService.TrimCaches();
+
+        if (removed > 0)
+            LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Trimmed {removed} cache entries");
+    }
+
+    /// <summary>Removes the least recently updated entries until the cache is at 90% of its cap.</summary>
+    internal static int TrimOldest<TKey, TValue>(ConcurrentDictionary<TKey, TValue> cache, int maxEntries, Func<TValue, DateTime> updated)
+        where TKey : notnull
+    {
+        var excess = cache.Count - maxEntries;
+        if (excess <= 0) return 0;
+
+        var toRemove = cache
+            .OrderBy(kvp => updated(kvp.Value))
+            .Take(excess + maxEntries / 10)
+            .Select(kvp => kvp.Key)
+            .ToList();
+
+        var removed = 0;
+        foreach (var key in toRemove)
+            if (cache.TryRemove(key, out _)) removed++;
+        return removed;
     }
 
     /// <summary>
@@ -982,8 +1148,9 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
 
         if (enabled)
         {
+            // Subscriptions are re-applied by the next framework tick (SyncSubscriptions).
+            _appliedSubscriptionSignature = null;
             await _webSocketService.StartAsync();
-            await _webSocketService.SubscribeToAllAsync();
         }
         else
         {
@@ -992,17 +1159,16 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
     }
 
     /// <summary>
-    /// Reconnects the WebSocket to apply updated channel subscriptions.
+    /// Applies updated channel subscriptions and makes sure the WebSocket is connected. Channel
+    /// changes go out as subscribe/unsubscribe messages, so the connection is not dropped.
     /// </summary>
     public async Task ReconnectWebSocketAsync()
     {
         if (!Settings.Enabled) return;
 
-        LogService.Debug(LogCategory.PriceTracking, "[PriceTracking] Reconnecting WebSocket to apply channel subscription changes...");
-        await _webSocketService.StopAsync();
-        _webSocketService.ClearSubscribedChannels();
+        LogService.Debug(LogCategory.PriceTracking, "[PriceTracking] Applying channel subscription changes...");
+        _appliedSubscriptionSignature = null;
         await _webSocketService.StartAsync();
-        await _webSocketService.SubscribeToAllAsync();
     }
 
     /// <summary>

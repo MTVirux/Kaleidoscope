@@ -18,6 +18,15 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     private const int MaxReconnectDelayMs = 60000;
     private const int MaxFeedEntries = 1000;
 
+    // A connect attempt that hangs (DNS, TLS, an unresponsive server) is abandoned after this long
+    // and treated like any other failed attempt, so it is retried with backoff.
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
+
+    // Pings detect a half-open connection that would otherwise leave ReceiveAsync waiting forever.
+    private static readonly TimeSpan KeepAliveInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan KeepAliveTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
+
     private readonly IPluginLog _log;
     private readonly ConfigurationService _configService;
     private readonly UniversalisService _universalisService;
@@ -27,12 +36,22 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     private Task? _receiveTask;
     private volatile bool _isConnected;
     private volatile bool _disposed;
-    private DateTime _lastConnectAttempt = DateTime.MinValue;
+
+    // Set by StopAsync so pending or in-flight reconnects give up; cleared by StartAsync.
+    private volatile bool _stopped;
     private int _currentReconnectDelayMs = InitialReconnectDelayMs;
+    private int _reconnectScheduled;
+    private CancellationTokenSource _reconnectCts = new();
     private static Random JitterRng => Random.Shared;
+
+    // One connect at a time; ClientWebSocket also allows only one outstanding send.
+    private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private readonly SemaphoreSlim _sendLock = new(1, 1);
 
     private readonly HashSet<string> _subscribedChannels = new();
     private readonly object _channelLock = new();
+    // Read every frame by the inventory value tool, so kept as a flag instead of scanning the set.
+    private volatile bool _salesSubscribed;
 
     // Live feed data - thread-safe circular buffer
     private readonly ConcurrentQueue<PriceFeedEntry> _liveFeed = new();
@@ -71,114 +90,156 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     }
 
     /// <summary>
-    /// Starts the WebSocket connection if price tracking is enabled.
+    /// Starts the WebSocket connection if price tracking is enabled. A failed attempt is retried
+    /// automatically with exponential backoff until it succeeds or <see cref="StopAsync"/> is called.
     /// </summary>
     public async Task StartAsync()
     {
         LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] StartAsync called - disposed={_disposed}, enabled={Settings.Enabled}, connected={_isConnected}");
-        
+
         if (_disposed)
         {
             LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Cannot start - already disposed");
             return;
         }
-        
+
         if (!Settings.Enabled)
         {
             LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Price tracking is disabled, not starting");
             return;
         }
 
-        if (_isConnected || _webSocket?.State == WebSocketState.Connecting)
+        _stopped = false;
+
+        if (_isConnected && _webSocket?.State == WebSocketState.Open)
         {
-            LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Already connected or connecting");
+            LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Already connected");
             return;
         }
 
+        // Starting explicitly skips any backoff wait that is pending.
+        _currentReconnectDelayMs = InitialReconnectDelayMs;
         await ConnectAsync();
     }
 
     /// <summary>
-    /// Stops the WebSocket connection.
+    /// Stops the WebSocket connection and cancels any pending reconnect.
     /// </summary>
     public async Task StopAsync()
     {
         LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Stopping WebSocket connection");
 
-        _cts?.Cancel();
+        _stopped = true;
+        CancelPendingReconnect();
 
-        if (_webSocket != null)
+        // Abort an attempt that is still connecting before waiting for it to release the lock.
+        try { _cts?.Cancel(); }
+        catch (ObjectDisposedException) { }
+
+        await _connectLock.WaitAsync();
+        try
         {
-            try
+            _cts?.Cancel();
+
+            var ws = _webSocket;
+            _webSocket = null;
+            if (ws != null)
             {
-                if (_webSocket.State == WebSocketState.Open)
+                try
                 {
-                    await _webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Shutting down", CancellationToken.None);
+                    if (ws.State == WebSocketState.Open)
+                    {
+                        using var closeCts = new CancellationTokenSource(CloseTimeout);
+                        await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "Shutting down", closeCts.Token);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error during close: {ex.Message}");
+                }
+                finally
+                {
+                    ws.Dispose();
                 }
             }
-            catch (Exception ex)
-            {
-                LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error during close: {ex.Message}");
-            }
-            finally
-            {
-                _webSocket.Dispose();
-                _webSocket = null;
-            }
+
+            _isConnected = false;
+        }
+        finally
+        {
+            _connectLock.Release();
         }
 
-        _isConnected = false;
         OnConnectionStateChanged?.Invoke(false);
     }
 
+    /// <summary>
+    /// Makes one connection attempt. On failure it schedules the next attempt with backoff, so a
+    /// connection that never came up is retried exactly like one that dropped.
+    /// </summary>
     private async Task ConnectAsync()
     {
-        if (_disposed)
+        if (_disposed || _stopped)
         {
-            LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] ConnectAsync - already disposed");
+            LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] ConnectAsync - disposed or stopped");
             return;
         }
-        
-        var now = DateTime.UtcNow;
-        var msSinceLastAttempt = (now - _lastConnectAttempt).TotalMilliseconds;
-        if (msSinceLastAttempt < _currentReconnectDelayMs)
-        {
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] ConnectAsync - rate limited, {msSinceLastAttempt:F0}ms since last attempt (backoff: {_currentReconnectDelayMs}ms)");
+
+        // Another attempt is already running; it schedules its own retry if it fails.
+        if (!await _connectLock.WaitAsync(0))
             return;
-        }
-        _lastConnectAttempt = now;
 
         try
         {
+            if (_disposed || _stopped)
+                return;
+            if (_isConnected && _webSocket?.State == WebSocketState.Open)
+                return;
+
             LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Connecting to {WebSocketUrl}");
 
             _cts?.Cancel();
-            _cts = new CancellationTokenSource();
+            var cts = new CancellationTokenSource();
+            _cts = cts;
 
             _webSocket?.Dispose();
-            _webSocket = new ClientWebSocket();
-            _webSocket.Options.SetRequestHeader("User-Agent", "Kaleidoscope-FFXIV-Plugin");
+            var ws = new ClientWebSocket();
+            ws.Options.SetRequestHeader("User-Agent", "Kaleidoscope-FFXIV-Plugin");
+            ws.Options.KeepAliveInterval = KeepAliveInterval;
+            ws.Options.KeepAliveTimeout = KeepAliveTimeout;
+            _webSocket = ws;
 
-            await _webSocket.ConnectAsync(new Uri(WebSocketUrl), _cts.Token);
+            using (var connectCts = CancellationTokenSource.CreateLinkedTokenSource(cts.Token))
+            {
+                connectCts.CancelAfter(ConnectTimeout);
+                await ws.ConnectAsync(new Uri(WebSocketUrl), connectCts.Token);
+            }
 
             _isConnected = true;
             _currentReconnectDelayMs = InitialReconnectDelayMs; // Reset backoff on success
             LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Connected successfully");
             OnConnectionStateChanged?.Invoke(true);
 
+            _receiveTask = ReceiveLoopAsync(ws, cts.Token);
             await ResubscribeChannelsAsync();
-
-            _receiveTask = ReceiveLoopAsync(_cts.Token);
         }
         catch (Exception ex)
         {
-            LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] Connection failed: {ex.Message}");
             _isConnected = false;
+            if (_disposed || _stopped)
+                return;
+
+            LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] Connection failed: {ex.Message}");
             OnConnectionStateChanged?.Invoke(false);
+            ScheduleReconnect();
+        }
+        finally
+        {
+            _connectLock.Release();
         }
     }
 
-    private async Task ReceiveLoopAsync(CancellationToken ct)
+    private async Task ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct)
     {
         var buffer = new byte[8192];
         // Reuse a single MemoryStream across messages to avoid per-message allocation
@@ -186,14 +247,14 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
 
         try
         {
-            while (!ct.IsCancellationRequested && _webSocket?.State == WebSocketState.Open)
+            while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
                 ms.SetLength(0); // Reset without reallocating
 
                 WebSocketReceiveResult result;
                 do
                 {
-                    result = await _webSocket.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
+                    result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);
                     ms.Write(buffer, 0, result.Count);
                 } while (!result.EndOfMessage);
 
@@ -221,6 +282,10 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
         {
             // Normal cancellation
         }
+        catch (Exception) when (ct.IsCancellationRequested)
+        {
+            // The socket was replaced or disposed on purpose
+        }
         catch (WebSocketException ex)
         {
             LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] WebSocket error: {ex.Message}");
@@ -232,42 +297,81 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
         finally
         {
             ms.Dispose();
-            _isConnected = false;
-            OnConnectionStateChanged?.Invoke(false);
 
-            // Attempt reconnect with exponential backoff if not cancelled
-            if (!ct.IsCancellationRequested && Settings.Enabled)
+            // A loop for a socket that has since been replaced must not report the new one as down.
+            if (ReferenceEquals(_webSocket, ws) || _webSocket == null)
             {
-                // Add jitter (±20%) to prevent thundering herd
-                var jitter = (int)(_currentReconnectDelayMs * 0.2 * (JitterRng.NextDouble() * 2 - 1));
-                var delayWithJitter = Math.Max(1000, _currentReconnectDelayMs + jitter);
-                
-                LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Scheduling reconnect in {delayWithJitter}ms (backoff: {_currentReconnectDelayMs}ms)");
-                
-                // Increase backoff for next failure (capped at max)
-                _currentReconnectDelayMs = Math.Min(_currentReconnectDelayMs * 2, MaxReconnectDelayMs);
-
-                _ = ReconnectAfterDelayAsync(delayWithJitter);
+                _isConnected = false;
+                OnConnectionStateChanged?.Invoke(false);
             }
+
+            if (!ct.IsCancellationRequested)
+                ScheduleReconnect();
         }
     }
 
     /// <summary>
-    /// Waits for the backoff delay, then attempts to reconnect. Guards against reconnecting after
-    /// disposal and never throws, so a failed reconnect during shutdown is silently ignored.
+    /// Schedules one reconnect attempt after the current backoff delay (with jitter), then doubles
+    /// the backoff up to <see cref="MaxReconnectDelayMs"/>. At most one attempt is pending at a time;
+    /// a successful connect resets the backoff.
     /// </summary>
-    private async Task ReconnectAfterDelayAsync(int delayMs)
+    private void ScheduleReconnect()
+    {
+        if (_disposed || _stopped || !Settings.Enabled)
+            return;
+        if (Interlocked.CompareExchange(ref _reconnectScheduled, 1, 0) != 0)
+            return;
+
+        var baseDelay = _currentReconnectDelayMs;
+        // Add jitter (±20%) to prevent thundering herd
+        var jitter = (int)(baseDelay * 0.2 * (JitterRng.NextDouble() * 2 - 1));
+        var delayWithJitter = Math.Max(1000, baseDelay + jitter);
+        _currentReconnectDelayMs = Math.Min(baseDelay * 2, MaxReconnectDelayMs);
+
+        LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Scheduling reconnect in {delayWithJitter}ms (backoff: {baseDelay}ms)");
+
+        CancellationToken token;
+        try { token = _reconnectCts.Token; }
+        catch (ObjectDisposedException) { Interlocked.Exchange(ref _reconnectScheduled, 0); return; }
+
+        _ = ReconnectAfterDelayAsync(delayWithJitter, token);
+    }
+
+    /// <summary>
+    /// Waits for the backoff delay, then attempts to reconnect. Never throws; a failed attempt
+    /// schedules the next one from inside <see cref="ConnectAsync"/>.
+    /// </summary>
+    private async Task ReconnectAfterDelayAsync(int delayMs, CancellationToken token)
     {
         try
         {
-            await Task.Delay(delayMs, CancellationToken.None);
-            if (_disposed) return;
+            await Task.Delay(delayMs, token);
+        }
+        catch (OperationCanceledException)
+        {
+            Interlocked.Exchange(ref _reconnectScheduled, 0);
+            return;
+        }
+
+        Interlocked.Exchange(ref _reconnectScheduled, 0);
+        if (_disposed || _stopped) return;
+
+        try
+        {
             await ConnectAsync();
         }
         catch (Exception ex)
         {
             LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] Reconnect failed: {ex.Message}");
         }
+    }
+
+    private void CancelPendingReconnect()
+    {
+        var old = Interlocked.Exchange(ref _reconnectCts, new CancellationTokenSource());
+        try { old.Cancel(); }
+        catch (ObjectDisposedException) { }
+        Interlocked.Exchange(ref _reconnectScheduled, 0);
     }
 
     private void ProcessMessage(byte[] data)
@@ -695,54 +799,76 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     }
 
     /// <summary>
-    /// Subscribes to updates for all items on specified worlds/DCs.
+    /// Builds the channel names for the enabled event types. With <paramref name="worldIds"/> null
+    /// the channels are global (every world); otherwise each world gets its own filtered channel,
+    /// so the server only sends updates for those worlds.
     /// </summary>
-    public async Task SubscribeToAllAsync()
+    public static List<string> BuildChannels(PriceTrackingSettings settings, IReadOnlyCollection<int>? worldIds)
+    {
+        var eventChannels = new List<string>(3);
+        if (settings.SubscribeListingsAdd) eventChannels.Add("listings/add");
+        if (settings.SubscribeListingsRemove) eventChannels.Add("listings/remove");
+        if (settings.SubscribeSalesAdd) eventChannels.Add("sales/add");
+
+        if (worldIds == null)
+            return eventChannels;
+
+        var channels = new List<string>(eventChannels.Count * worldIds.Count);
+        foreach (var worldId in worldIds.OrderBy(id => id))
+        {
+            foreach (var channel in eventChannels)
+                channels.Add($"{channel}{{world={worldId}}}");
+        }
+        return channels;
+    }
+
+    /// <summary>
+    /// Replaces the subscribed channels with <paramref name="channels"/>. While connected only the
+    /// difference is sent (unsubscribe removed channels, subscribe new ones); otherwise the set is
+    /// stored and sent on the next connect.
+    /// </summary>
+    public async Task SetSubscriptionsAsync(IReadOnlyCollection<string> channels)
     {
         if (_disposed) return;
-        
-        // Subscribe to events for configured scope, respecting channel settings
-        var settings = Settings;
 
-        if (!settings.SubscribeListingsAdd && !settings.SubscribeListingsRemove && !settings.SubscribeSalesAdd)
+        List<string> toAdd;
+        List<string> toRemove;
+        lock (_channelLock)
         {
-            LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] No channels enabled, skipping subscription");
-            return;
+            var desired = new HashSet<string>(channels);
+            toRemove = _subscribedChannels.Where(c => !desired.Contains(c)).ToList();
+            toAdd = desired.Where(c => !_subscribedChannels.Contains(c)).ToList();
+            _subscribedChannels.Clear();
+            _subscribedChannels.UnionWith(desired);
+            UpdateSalesFlagLocked();
         }
 
-        switch (settings.ScopeMode)
+        if (toAdd.Count == 0 && toRemove.Count == 0)
+            return;
+
+        LogService.Debug(LogCategory.Universalis, $"[UniversalisWebSocket] Updating subscriptions: +{toAdd.Count} -{toRemove.Count} channel(s)");
+
+        if (!_isConnected || _webSocket?.State != WebSocketState.Open)
+            return;
+
+        foreach (var channel in toRemove)
+            await TrySendChannelMessageAsync(CreateUnsubscribeMessage(channel), "unsubscribe from", channel);
+
+        foreach (var channel in toAdd)
+            await TrySendChannelMessageAsync(CreateSubscribeMessage(channel), "subscribe to", channel);
+    }
+
+    private async Task TrySendChannelMessageAsync(byte[] message, string action, string channel)
+    {
+        try
         {
-            case PriceTrackingScopeMode.All:
-                if (settings.SubscribeListingsAdd)
-                    await SubscribeAsync("listings/add");
-                if (settings.SubscribeListingsRemove)
-                    await SubscribeAsync("listings/remove");
-                if (settings.SubscribeSalesAdd)
-                    await SubscribeAsync("sales/add");
-                break;
-
-            case PriceTrackingScopeMode.ByWorld:
-                foreach (var worldId in settings.SelectedWorldIds)
-                {
-                    if (settings.SubscribeListingsAdd)
-                        await SubscribeAsync($"listings/add{{world={worldId}}}");
-                    if (settings.SubscribeListingsRemove)
-                        await SubscribeAsync($"listings/remove{{world={worldId}}}");
-                    if (settings.SubscribeSalesAdd)
-                        await SubscribeAsync($"sales/add{{world={worldId}}}");
-                }
-                break;
-
-            // For DC and Region, we'd need to resolve to world IDs
-            // This would require fetching world data first
-            default:
-                if (settings.SubscribeListingsAdd)
-                    await SubscribeAsync("listings/add");
-                if (settings.SubscribeListingsRemove)
-                    await SubscribeAsync("listings/remove");
-                if (settings.SubscribeSalesAdd)
-                    await SubscribeAsync("sales/add");
-                break;
+            await SendMessageAsync(message);
+            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Sent {action}: {channel}");
+        }
+        catch (Exception ex)
+        {
+            // A dropped connection resubscribes the whole set when it comes back.
+            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Failed to {action} {channel}: {ex.Message}");
         }
     }
 
@@ -752,10 +878,12 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     public async Task SubscribeAsync(string channel)
     {
         if (_disposed) return;
-        
+
         lock (_channelLock)
         {
-            _subscribedChannels.Add(channel);
+            if (!_subscribedChannels.Add(channel))
+                return;
+            UpdateSalesFlagLocked();
         }
 
         if (!_isConnected || _webSocket?.State != WebSocketState.Open)
@@ -763,16 +891,7 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
             return;
         }
 
-        try
-        {
-            var message = CreateSubscribeMessage(channel);
-            await SendMessageAsync(message);
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Subscribed to: {channel}");
-        }
-        catch (Exception ex)
-        {
-            LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] Failed to subscribe to {channel}: {ex.Message}");
-        }
+        await TrySendChannelMessageAsync(CreateSubscribeMessage(channel), "subscribe to", channel);
     }
 
     /// <summary>
@@ -782,7 +901,9 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     {
         lock (_channelLock)
         {
-            _subscribedChannels.Remove(channel);
+            if (!_subscribedChannels.Remove(channel))
+                return;
+            UpdateSalesFlagLocked();
         }
 
         if (!_isConnected || _webSocket?.State != WebSocketState.Open)
@@ -790,16 +911,7 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
             return;
         }
 
-        try
-        {
-            var message = CreateUnsubscribeMessage(channel);
-            await SendMessageAsync(message);
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Unsubscribed from: {channel}");
-        }
-        catch (Exception ex)
-        {
-            LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] Failed to unsubscribe from {channel}: {ex.Message}");
-        }
+        await TrySendChannelMessageAsync(CreateUnsubscribeMessage(channel), "unsubscribe from", channel);
     }
 
     /// <summary>
@@ -811,6 +923,7 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
         lock (_channelLock)
         {
             _subscribedChannels.Clear();
+            _salesSubscribed = false;
         }
         LogService.Verbose(LogCategory.Universalis, "[UniversalisWebSocket] Cleared all subscribed channels");
     }
@@ -818,13 +931,10 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     /// <summary>
     /// Checks if any sales/add channel is currently subscribed (global or per-world).
     /// </summary>
-    public bool IsSalesChannelSubscribed()
-    {
-        lock (_channelLock)
-        {
-            return _subscribedChannels.Any(c => c.StartsWith("sales/add"));
-        }
-    }
+    public bool IsSalesChannelSubscribed() => _salesSubscribed;
+
+    private void UpdateSalesFlagLocked()
+        => _salesSubscribed = _subscribedChannels.Any(c => c.StartsWith("sales/add", StringComparison.Ordinal));
 
     private async Task ResubscribeChannelsAsync()
     {
@@ -844,9 +954,14 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
             }
             catch (Exception ex)
             {
+                // The connection went away; the reconnect resubscribes the whole set.
                 LogService.Warning(LogCategory.Universalis, $"[UniversalisWebSocket] Failed to re-subscribe to {channel}: {ex.Message}");
+                break;
             }
         }
+
+        if (channels.Count > 0)
+            LogService.Debug(LogCategory.Universalis, $"[UniversalisWebSocket] Subscribed to {channels.Count} channel(s)");
     }
 
     private byte[] CreateSubscribeMessage(string channel)
@@ -895,16 +1010,27 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
 
     private async Task SendMessageAsync(byte[] message)
     {
-        if (_webSocket?.State != WebSocketState.Open)
+        // ClientWebSocket allows a single outstanding send; subscription updates and the
+        // resubscribe on connect can otherwise overlap.
+        await _sendLock.WaitAsync();
+        try
         {
-            throw new InvalidOperationException("WebSocket is not connected");
-        }
+            var ws = _webSocket;
+            if (ws?.State != WebSocketState.Open)
+            {
+                throw new InvalidOperationException("WebSocket is not connected");
+            }
 
-        await _webSocket.SendAsync(
-            new ArraySegment<byte>(message),
-            WebSocketMessageType.Binary,
-            true,
-            _cts?.Token ?? CancellationToken.None);
+            await ws.SendAsync(
+                new ArraySegment<byte>(message),
+                WebSocketMessageType.Binary,
+                true,
+                _cts?.Token ?? CancellationToken.None);
+        }
+        finally
+        {
+            _sendLock.Release();
+        }
     }
 
     /// <summary>
@@ -946,6 +1072,8 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
         {
             LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error disposing message log timer: {ex.Message}");
         }
+
+        CancelPendingReconnect();
 
         try
         {

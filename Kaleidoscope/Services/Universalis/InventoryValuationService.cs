@@ -3,6 +3,7 @@ using OtterGui.Services;
 using Kaleidoscope.Services.Characters;
 using Kaleidoscope.Services.Database;
 using Kaleidoscope.Services.Inventory;
+using Kaleidoscope.Services.Resources;
 
 namespace Kaleidoscope.Services.Universalis;
 
@@ -23,6 +24,7 @@ public sealed class InventoryValuationService : IService, IDisposable
     private readonly CharacterDataCacheService _characterDataCache;
     private readonly CurrencyTrackerService _currencyTrackerService;
     private readonly WorldDataProvider _worldDataProvider;
+    private readonly ResourceObservationService _resourceObservationService;
 
     private volatile bool _disposed;
 
@@ -36,8 +38,10 @@ public sealed class InventoryValuationService : IService, IDisposable
         KaleidoscopeDbService dbService,
         CharacterDataCacheService characterDataCache,
         CurrencyTrackerService currencyTrackerService,
-        WorldDataProvider worldDataProvider)
+        WorldDataProvider worldDataProvider,
+        ResourceObservationService resourceObservationService)
     {
+        _resourceObservationService = resourceObservationService;
         _configService = configService;
         _inventoryCacheService = inventoryCacheService;
         _salePriceCacheService = salePriceCacheService;
@@ -230,51 +234,159 @@ public sealed class InventoryValuationService : IService, IDisposable
     }
 
     /// <summary>
-    /// Takes value snapshots triggered by price updates or inventory changes.
-    /// Similar to TakeValueSnapshotsAsync but only writes to time-series tables (not inventory_value_history)
-    /// to avoid duplicating data. The inventory_value_history is still updated on the 15-minute interval.
+    /// Market-relevant holdings of one character (player plus retainers), read from the DB once
+    /// and reused until the resources table changes.
     /// </summary>
-    public async Task TakeEventDrivenValueSnapshotsAsync()
+    private sealed class CharacterHoldings
     {
-        if (_disposed) return;
+        public int? WorldId { get; init; }
+        public Dictionary<int, (long Player, long Retainers)> Items { get; } = new();
+    }
+
+    private sealed record HoldingsIndex(
+        long DbVersion,
+        Dictionary<ulong, CharacterHoldings> ByCharacter,
+        Dictionary<int, List<ulong>> HoldersByItem);
+
+    private HoldingsIndex? _holdingsIndex;
+    private readonly object _holdingsLock = new();
+
+    /// <summary>
+    /// Returns the holdings of every character, rebuilding it from the DB only when the resources
+    /// table changed since the last build (tracked by the flushed resources version).
+    /// </summary>
+    private HoldingsIndex GetHoldingsIndex()
+    {
+        lock (_holdingsLock)
+        {
+            var dbVersion = _resourceObservationService.DbVersion;
+            if (_holdingsIndex != null && _holdingsIndex.DbVersion == dbVersion)
+                return _holdingsIndex;
+
+            var worldData = _worldDataProvider.WorldData;
+            var byCharacter = new Dictionary<ulong, CharacterHoldings>();
+            var cachesByCharacter = _inventoryCacheService.GetAllInventories().GroupBy(c => c.CharacterId);
+
+            foreach (var group in cachesByCharacter)
+            {
+                if (group.Key == 0) continue;
+
+                var playerCache = group.FirstOrDefault(c => c.SourceType == Models.Inventory.InventorySourceType.Player);
+                var holdings = new CharacterHoldings
+                {
+                    WorldId = playerCache?.World != null ? worldData?.GetWorldId(playerCache.World) : null,
+                };
+
+                foreach (var cache in group)
+                {
+                    var isRetainer = cache.SourceType == Models.Inventory.InventorySourceType.Retainer;
+                    foreach (var item in cache.Items)
+                    {
+                        // Bound items cannot be sold on the market board
+                        if (item.IsBound) continue;
+
+                        var itemId = (int)item.ItemId;
+                        holdings.Items.TryGetValue(itemId, out var qty);
+                        holdings.Items[itemId] = isRetainer
+                            ? (qty.Player, qty.Retainers + item.Quantity)
+                            : (qty.Player + item.Quantity, qty.Retainers);
+                    }
+                }
+
+                byCharacter[group.Key] = holdings;
+            }
+
+            var holdersByItem = new Dictionary<int, List<ulong>>();
+            foreach (var (charId, holdings) in byCharacter)
+            {
+                foreach (var itemId in holdings.Items.Keys)
+                {
+                    if (!holdersByItem.TryGetValue(itemId, out var holders))
+                    {
+                        holders = new List<ulong>(1);
+                        holdersByItem[itemId] = holders;
+                    }
+                    holders.Add(charId);
+                }
+            }
+
+            _holdingsIndex = new HoldingsIndex(dbVersion, byCharacter, holdersByItem);
+            return _holdingsIndex;
+        }
+    }
+
+    /// <summary>
+    /// Takes value snapshots after sales of <paramref name="soldItemIds"/>. Only characters holding
+    /// one of those items are revalued; everyone else's value did not change.
+    /// Writes only to the time-series tables (not inventory_value_history), which is still updated
+    /// on the 15-minute interval.
+    /// </summary>
+    public Task TakeEventDrivenValueSnapshotsAsync(IReadOnlyCollection<int> soldItemIds)
+    {
+        if (_disposed || soldItemIds.Count == 0) return Task.CompletedTask;
 
         try
         {
-            var characterData = _characterDataCache.GetAllCharacterNames();
-            var characterIds = characterData
-                .Select(c => c.characterId)
-                .Distinct()
-                .ToList();
-
-            if (characterIds.Count == 0) return;
-
-            var characterNames = characterData.ToDictionary(c => c.characterId, c => c.name);
-
             var includeRetainers = _configService.Config.InventoryValue.IncludeRetainers;
+            var index = GetHoldingsIndex();
 
-            var tasks = characterIds.Select(async charId =>
+            var affected = new HashSet<ulong>();
+            foreach (var itemId in soldItemIds)
             {
-                var (total, gil, item, _) = await CalculateInventoryValueAsync(charId, includeRetainers);
-                characterNames.TryGetValue(charId, out var name);
-                return (charId, total, gil, item, name);
-            }).ToList();
-
-            var results = await Task.WhenAll(tasks);
-
-            // Queue to standard time-series tracking (frequent updates)
-            // Note: We don't write to inventory_value_history here - that's still on 15-minute interval
-            // Only item value - Gil is tracked via Gil currency, Total can be merged in UI
-            foreach (var (charId, total, gil, item, characterName) in results)
-            {
-                _currencyTrackerService.QueueInventoryValueSample(charId, item, characterName);
+                if (!index.HoldersByItem.TryGetValue(itemId, out var holders)) continue;
+                foreach (var charId in holders)
+                {
+                    var qty = index.ByCharacter[charId].Items[itemId];
+                    if (qty.Player > 0 || (includeRetainers && qty.Retainers > 0))
+                        affected.Add(charId);
+                }
             }
 
-            LogService.Verbose(LogCategory.PriceTracking, $"[PriceTracking] Event-driven value samples for {characterIds.Count} characters");
+            if (affected.Count == 0) return Task.CompletedTask;
+
+            var characterNames = _characterDataCache.GetAllCharacterNamesDict();
+            var marketableItems = _worldDataProvider.MarketableItems;
+            var sampled = 0;
+
+            foreach (var charId in affected)
+            {
+                // Same set of characters as before: only those known to the character cache.
+                if (!characterNames.TryGetValue(charId, out var characterName)) continue;
+
+                var holdings = index.ByCharacter[charId];
+                var quantities = new Dictionary<int, long>(holdings.Items.Count);
+                foreach (var (itemId, qty) in holdings.Items)
+                {
+                    if (marketableItems != null && !marketableItems.Contains(itemId)) continue;
+                    var quantity = qty.Player + (includeRetainers ? qty.Retainers : 0);
+                    if (quantity > 0) quantities[itemId] = quantity;
+                }
+
+                var includedWorldIds = holdings.WorldId.HasValue
+                    ? GetValueCalculationWorldIds(holdings.WorldId.Value)
+                    : null;
+                var itemValues = _salePriceCacheService.GetItemValues(quantities.Keys, includedWorldIds);
+
+                long itemValue = 0;
+                foreach (var (itemId, quantity) in quantities)
+                {
+                    if (itemValues.TryGetValue(itemId, out var unitPrice))
+                        itemValue += unitPrice * quantity;
+                }
+
+                // Only item value - Gil is tracked via Gil currency, Total can be merged in UI
+                _currencyTrackerService.QueueInventoryValueSample(charId, itemValue, characterName);
+                sampled++;
+            }
+
+            LogService.Verbose(LogCategory.PriceTracking, $"[PriceTracking] Event-driven value samples for {sampled} character(s) holding {soldItemIds.Count} sold item(s)");
         }
         catch (Exception ex)
         {
             LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Error taking event-driven value snapshots: {ex.Message}");
         }
+
+        return Task.CompletedTask;
     }
 
     /// <summary>

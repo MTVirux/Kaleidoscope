@@ -15,8 +15,24 @@ public sealed class ListingsService : IDisposable, IService
     private static readonly TimeSpan StaleThreshold = TimeSpan.FromMinutes(10);
     private const int MaxBackfillBatchSize = 100;
 
+    // Multi-world requests cost Universalis more per item, and region-wide requests for 100 items
+    // time out, so the batch shrinks as the scope grows.
+    private const int DataCenterBackfillBatchSize = 50;
+    private const int RegionBackfillBatchSize = 20;
+    private const int MaxWorldsForDataCenterBatch = 12;
+
     /// <summary>Delay between API batches to avoid rate limiting.</summary>
     private const int BackfillBatchDelayMs = 200;
+
+    // Items whose request still failed after splitting down to single items are retried later
+    // with backoff instead of staying without listings until the next restart.
+    private static readonly TimeSpan RetryCheckInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan InitialRetryDelay = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(30);
+
+    // Bound on (item, world) entries. Entries for worlds outside the tracking scope are dropped
+    // first, then the least recently updated ones, sparing items the characters hold.
+    private const int MaxListingsCacheEntries = 100_000;
 
     private readonly IPluginLog _log;
     private readonly IFramework _framework;
@@ -33,6 +49,25 @@ public sealed class ListingsService : IDisposable, IService
     private volatile bool _disposed;
     private volatile bool _initialized;
     private CancellationTokenSource? _backfillCts;
+
+    // Worlds in the tracking scope (null = every world), set by PriceTrackingService.
+    private volatile HashSet<int>? _scopeWorldIds;
+
+    // Items the characters hold, from the last backfill; kept when the cache is trimmed.
+    private volatile HashSet<int> _inventoryItemIds = new();
+
+    private sealed class PendingRetry
+    {
+        public required string Scope { get; init; }
+        public required int[] WorldIds { get; init; }
+        public HashSet<int> ItemIds { get; } = new();
+        public int Attempts { get; set; }
+        public DateTime NextAttempt { get; set; }
+    }
+
+    private readonly Dictionary<string, PendingRetry> _pendingRetries = new();
+    private readonly object _retryLock = new();
+    private Task? _retryLoop;
 
     public bool IsInitialized => _initialized;
     public int CacheCount => _listingsCache.Count;
@@ -70,8 +105,11 @@ public sealed class ListingsService : IDisposable, IService
         {
             LogService.Debug(LogCategory.Listings, "[ListingsService] Starting initialization and backfill");
             _backfillCts = new CancellationTokenSource();
+            var ct = _backfillCts.Token;
 
-            await BackfillStaleListingsAsync(worldData, marketableItems, _backfillCts.Token);
+            await BackfillStaleListingsAsync(worldData, marketableItems, ct);
+
+            _retryLoop ??= Task.Run(() => RetryFailedBackfillsLoopAsync(ct));
 
             _initialized = true;
             LogService.Debug(LogCategory.Listings, "[ListingsService] Initialization complete");
@@ -86,10 +124,60 @@ public sealed class ListingsService : IDisposable, IService
         }
     }
 
+    /// <summary>
+    /// Sets the worlds in the tracking scope (null = every world). Live updates for other worlds
+    /// are ignored and their cached entries are dropped on the next <see cref="TrimCache"/>.
+    /// </summary>
+    public void SetScopeWorlds(IReadOnlySet<int>? worldIds)
+        => _scopeWorldIds = worldIds == null ? null : new HashSet<int>(worldIds);
+
+    /// <summary>
+    /// Keeps the cache bounded. Returns the number of entries removed.
+    /// </summary>
+    public int TrimCache()
+    {
+        var removed = 0;
+
+        var scope = _scopeWorldIds;
+        if (scope != null)
+        {
+            foreach (var key in _listingsCache.Keys)
+            {
+                if (!scope.Contains(key.worldId) && _listingsCache.TryRemove(key, out _))
+                    removed++;
+            }
+        }
+
+        var excess = _listingsCache.Count - MaxListingsCacheEntries;
+        if (excess > 0)
+        {
+            // Trim to 90% of the cap; entries for held items go last.
+            var held = _inventoryItemIds;
+            var toRemove = _listingsCache
+                .OrderBy(kvp => held.Contains(kvp.Key.itemId))
+                .ThenBy(kvp => kvp.Value.LastUpdated)
+                .Take(excess + MaxListingsCacheEntries / 10)
+                .Select(kvp => kvp.Key)
+                .ToList();
+
+            foreach (var key in toRemove)
+            {
+                if (_listingsCache.TryRemove(key, out _))
+                    removed++;
+            }
+        }
+
+        return removed;
+    }
+
     private void OnPriceUpdate(PriceFeedEntry entry)
     {
         try
         {
+            var scope = _scopeWorldIds;
+            if (scope != null && !scope.Contains(entry.WorldId))
+                return;
+
             var changed = entry.EventType switch
             {
                 "Listing Added" => AddListingFromWebSocket(entry),
@@ -345,6 +433,7 @@ public sealed class ListingsService : IDisposable, IService
         });
 
         var allItemIds = inventoryItems.Distinct().ToList();
+        _inventoryItemIds = new HashSet<int>(allItemIds);
 
         if (allItemIds.Count == 0)
         {
@@ -387,18 +476,70 @@ public sealed class ListingsService : IDisposable, IService
 
             LogService.Debug(LogCategory.Listings, $"[ListingsService] Backfilling {itemsToFetch.Count} stale/missing listings for scope '{scope}'...");
 
-            // Fetch in batches
-            var batchNumber = 0;
-            var totalBatches = (int)Math.Ceiling(itemsToFetch.Count / (double)MaxBackfillBatchSize);
-            foreach (var batch in itemsToFetch.Chunk(MaxBackfillBatchSize))
+            var (applied, failed) = await FetchListingsAsync(scope, itemsToFetch.ToList(), worldIds, ct);
+            fetched += applied;
+
+            if (failed.Count > 0)
+                QueueRetry(scope, worldIds, failed);
+        }
+
+        LogService.Debug(LogCategory.Listings, $"[ListingsService] Backfill complete, fetched {fetched} listings from API");
+    }
+
+    private static int GetBatchSize(int worldCount)
+        => worldCount <= 1 ? MaxBackfillBatchSize
+            : worldCount <= MaxWorldsForDataCenterBatch ? DataCenterBackfillBatchSize
+            : RegionBackfillBatchSize;
+
+    /// <summary>
+    /// Fetches listings for <paramref name="itemIds"/> in batches sized for the scope. A batch that
+    /// fails (timeout or error) is split in half and each half retried, down to single items.
+    /// Returns how many items were applied and the items that still failed on their own.
+    /// </summary>
+    private async Task<(int Applied, List<int> Failed)> FetchListingsAsync(
+        string scope,
+        IReadOnlyList<int> itemIds,
+        IReadOnlyCollection<int> worldIds,
+        CancellationToken ct)
+    {
+        var applied = 0;
+        var failed = new List<int>();
+
+        var pending = new Stack<int[]>();
+        foreach (var chunk in itemIds.Chunk(GetBatchSize(worldIds.Count)).Reverse())
+            pending.Push(chunk);
+
+        var requests = 0;
+        while (pending.Count > 0)
+        {
+            ct.ThrowIfCancellationRequested();
+            var batch = pending.Pop();
+
+            if (requests++ > 0)
+                await Task.Delay(BackfillBatchDelayMs, ct);
+
+            var ok = false;
+            try
             {
-                if (ct.IsCancellationRequested) break;
-                batchNumber++;
-
-                try
+                if (batch.Length == 1)
                 {
-                    LogService.Debug(LogCategory.Listings, $"[ListingsService] Fetching batch {batchNumber}/{totalBatches} ({batch.Length} items) for scope '{scope}'...");
+                    // A single-item request returns the item itself rather than an "items" map.
+                    var data = await _universalisService.GetMarketBoardDataAsync(
+                        scope,
+                        (uint)batch[0],
+                        listings: ListingsCacheEntry.MaxPricesPerType,
+                        entries: 0,
+                        cancellationToken: ct);
 
+                    if (data != null)
+                    {
+                        ApplyMarketDataToListings(batch[0], data, worldIds);
+                        applied++;
+                        ok = true;
+                    }
+                }
+                else
+                {
                     var data = await _universalisService.GetMarketBoardDataAsync(
                         scope,
                         batch.Select(i => (uint)i),
@@ -413,25 +554,104 @@ public sealed class ListingsService : IDisposable, IService
                             if (int.TryParse(kvp.Key, out var itemId))
                             {
                                 ApplyMarketDataToListings(itemId, kvp.Value, worldIds);
-                                fetched++;
+                                applied++;
                             }
                         }
+                        ok = true;
                     }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                LogService.Warning(LogCategory.Listings, $"[ListingsService] Error fetching {batch.Length} item(s) for scope '{scope}': {ex.Message}");
+            }
 
-                    // Small delay between batches to avoid rate limiting
-                    if (batch.Length == MaxBackfillBatchSize)
-                    {
-                        await Task.Delay(BackfillBatchDelayMs, ct);
-                    }
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException)
-                {
-                    LogService.Warning(LogCategory.Listings, $"[ListingsService] Error fetching batch for scope '{scope}': {ex.Message}");
-                }
+            ct.ThrowIfCancellationRequested();
+            if (ok) continue;
+
+            if (batch.Length > 1)
+            {
+                var half = batch.Length / 2;
+                LogService.Debug(LogCategory.Listings, $"[ListingsService] Batch of {batch.Length} failed for scope '{scope}', retrying as {half} + {batch.Length - half}");
+                pending.Push(batch[half..]);
+                pending.Push(batch[..half]);
+            }
+            else
+            {
+                failed.Add(batch[0]);
             }
         }
 
-        LogService.Debug(LogCategory.Listings, $"[ListingsService] Backfill complete, fetched {fetched} listings from API");
+        if (failed.Count > 0)
+            LogService.Warning(LogCategory.Listings, $"[ListingsService] {failed.Count} item(s) still failed for scope '{scope}'; retrying later");
+
+        return (applied, failed);
+    }
+
+    private void QueueRetry(string scope, IReadOnlyCollection<int> worldIds, IEnumerable<int> itemIds)
+    {
+        lock (_retryLock)
+        {
+            if (!_pendingRetries.TryGetValue(scope, out var retry))
+            {
+                retry = new PendingRetry { Scope = scope, WorldIds = worldIds.ToArray() };
+                _pendingRetries[scope] = retry;
+            }
+
+            retry.ItemIds.UnionWith(itemIds);
+            var delay = TimeSpan.FromTicks(Math.Min(
+                InitialRetryDelay.Ticks * (1L << Math.Min(retry.Attempts, 10)),
+                MaxRetryDelay.Ticks));
+            retry.NextAttempt = DateTime.UtcNow + delay;
+            retry.Attempts++;
+        }
+    }
+
+    /// <summary>
+    /// Retries items whose backfill failed, with a backoff that grows to <see cref="MaxRetryDelay"/>.
+    /// Runs until the service is disposed.
+    /// </summary>
+    private async Task RetryFailedBackfillsLoopAsync(CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested && !_disposed)
+            {
+                await Task.Delay(RetryCheckInterval, ct);
+
+                List<PendingRetry> due;
+                lock (_retryLock)
+                {
+                    var now = DateTime.UtcNow;
+                    due = _pendingRetries.Values.Where(r => r.NextAttempt <= now).ToList();
+                    foreach (var retry in due)
+                        _pendingRetries.Remove(retry.Scope);
+                }
+
+                foreach (var retry in due)
+                {
+                    LogService.Debug(LogCategory.Listings, $"[ListingsService] Retrying {retry.ItemIds.Count} item(s) for scope '{retry.Scope}' (attempt {retry.Attempts + 1})");
+                    var (_, failed) = await FetchListingsAsync(retry.Scope, retry.ItemIds.ToList(), retry.WorldIds, ct);
+                    if (failed.Count == 0) continue;
+
+                    lock (_retryLock)
+                    {
+                        // Carry the attempt count over so the backoff keeps growing for persistent failures.
+                        if (!_pendingRetries.ContainsKey(retry.Scope))
+                            _pendingRetries[retry.Scope] = new PendingRetry { Scope = retry.Scope, WorldIds = retry.WorldIds, Attempts = retry.Attempts };
+                    }
+                    QueueRetry(retry.Scope, retry.WorldIds, failed);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Shutting down
+        }
+        catch (Exception ex)
+        {
+            LogService.Error(LogCategory.Listings, $"[ListingsService] Backfill retry loop stopped: {ex.Message}");
+        }
     }
 
     /// <summary>
@@ -571,39 +791,16 @@ public sealed class ListingsService : IDisposable, IService
 
         LogService.Debug(LogCategory.Listings, $"[ListingsService] Manual backfill for {itemList.Count} items from API...");
 
-        foreach (var batch in itemList.Chunk(MaxBackfillBatchSize))
+        try
         {
-            if (ct.IsCancellationRequested) break;
-
-            try
-            {
-                var data = await _universalisService.GetMarketBoardDataAsync(
-                    scope,
-                    batch.Select(i => (uint)i),
-                    listings: ListingsCacheEntry.MaxPricesPerType, // Get 5 listings for averaging
-                    entries: 0,
-                    cancellationToken: ct);
-
-                if (data?.Items != null)
-                {
-                    foreach (var kvp in data.Items)
-                    {
-                        if (int.TryParse(kvp.Key, out var itemId))
-                        {
-                            ApplyMarketDataToListings(itemId, kvp.Value, new[] { worldId });
-                        }
-                    }
-                }
-
-                if (batch.Length == MaxBackfillBatchSize)
-                {
-                    await Task.Delay(BackfillBatchDelayMs, ct);
-                }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                LogService.Warning(LogCategory.Listings, $"[ListingsService] Error in manual backfill: {ex.Message}");
-            }
+            var worldIds = new[] { worldId };
+            var (_, failed) = await FetchListingsAsync(scope, itemList, worldIds, ct);
+            if (failed.Count > 0)
+                QueueRetry(scope, worldIds, failed);
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelled by the caller
         }
     }
 

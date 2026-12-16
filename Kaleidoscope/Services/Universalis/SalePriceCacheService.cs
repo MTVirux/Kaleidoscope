@@ -339,6 +339,37 @@ public sealed class SalePriceCacheService : IService, IDisposable
         Interlocked.Increment(ref _version);
     }
 
+    /// <summary>
+    /// Evicts the oldest entries of every cache that is over its cap. The WebSocket update paths
+    /// add entries without evicting, so this runs periodically. Returns the number removed.
+    /// </summary>
+    public int TrimCaches()
+    {
+        var removed = 0;
+        removed += TrimToCap(_globalSaleCache);
+        removed += TrimToCap(_worldSaleCache);
+
+        var excess = _itemValueCache.Count - MaxCacheEntries;
+        if (excess > 0)
+        {
+            var before = _itemValueCache.Count;
+            EvictOldestItemValueEntries(excess + MaxCacheEntries / 10);
+            removed += before - _itemValueCache.Count;
+        }
+
+        return removed;
+    }
+
+    private int TrimToCap<TKey>(ConcurrentDictionary<TKey, SalePriceCacheEntry> cache) where TKey : notnull
+    {
+        var excess = cache.Count - MaxCacheEntries;
+        if (excess <= 0) return 0;
+
+        var before = cache.Count;
+        EvictOldestEntries(cache, excess + MaxCacheEntries / 10);
+        return Math.Max(0, before - cache.Count);
+    }
+
     public SalePriceCacheStatistics GetStatistics()
     {
         return new SalePriceCacheStatistics

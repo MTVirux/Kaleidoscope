@@ -617,7 +617,7 @@ public sealed class UniversalisService : IDisposable, IService
             await WaitForRateLimitAsync(cancellationToken);
 
             LogService.Debug(LogCategory.Universalis, $"UniversalisService: GET {url}");
-            var response = await _httpClient.GetAsync(url, cancellationToken);
+            using var response = await _httpClient.GetAsync(url, cancellationToken);
 
             if (!response.IsSuccessStatusCode)
             {
@@ -629,6 +629,13 @@ public sealed class UniversalisService : IDisposable, IService
             var result = JsonSerializer.Deserialize<T>(json, _jsonOptions);
             
             return result;
+        }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested && !_disposed)
+        {
+            // HttpClient reports its own timeout as a cancellation. Callers treat null as a failed
+            // request and retry with a smaller batch.
+            LogService.Warning(LogCategory.Universalis, $"UniversalisService: Request timed out after {_httpClient.Timeout.TotalSeconds:F0}s for {url}");
+            return null;
         }
         catch (TaskCanceledException)
         {
