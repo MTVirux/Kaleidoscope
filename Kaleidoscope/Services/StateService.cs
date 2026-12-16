@@ -143,9 +143,6 @@ public sealed class StateService : IService
     public bool IsInteracting => _isDragging || _isResizing;
 
     /// <inheritdoc />
-    public bool CanEditLayout => _isEditMode;
-
-    /// <inheritdoc />
     public event Action<bool>? OnFullscreenChanged;
 
     /// <inheritdoc />

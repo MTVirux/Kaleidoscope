@@ -442,20 +442,6 @@ public sealed class UniversalisService : IDisposable, IService
     }
 
     /// <summary>
-    /// Gets the current tax rates for a specific world.
-    /// </summary>
-    /// <param name="world">World name or ID.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>Tax rates for the world, or null if not found.</returns>
-    public async Task<TaxRates?> GetTaxRatesAsync(
-        string world,
-        CancellationToken cancellationToken = default)
-    {
-        var url = $"tax-rates?world={Uri.EscapeDataString(world)}";
-        return await GetAsync<TaxRates>(url, cancellationToken);
-    }
-
-    /// <summary>
     /// Gets the list of all marketable item IDs.
     /// This data is cached for the entire plugin session.
     /// </summary>
@@ -700,13 +686,4 @@ public sealed class MarketBoardMultiData
 
     [System.Text.Json.Serialization.JsonPropertyName("worldName")]
     public string? WorldName { get; set; }
-
-    /// <summary>
-    /// Gets market data for a specific item ID.
-    /// </summary>
-    public MarketBoardData? GetItem(uint itemId)
-    {
-        if (Items == null) return null;
-        return Items.TryGetValue(itemId.ToString(), out var data) ? data : null;
-    }
 }

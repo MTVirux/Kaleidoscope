@@ -43,12 +43,6 @@ public sealed class RecentSalesCacheEntry
         set { lock (_lock) { _lastUpdated = value; } }
     }
 
-    /// <summary>The most recent NQ sale price (0 if no NQ sales).</summary>
-    public int LastPriceNq { get { lock (_lock) { return _recentPricesNq.Count > 0 ? _recentPricesNq[0] : 0; } } }
-
-    /// <summary>The most recent HQ sale price (0 if no HQ sales).</summary>
-    public int LastPriceHq { get { lock (_lock) { return _recentPricesHq.Count > 0 ? _recentPricesHq[0] : 0; } } }
-
     /// <summary>
     /// Gets the average of the recent sale prices for NQ.
     /// Returns 0 if no sales exist.

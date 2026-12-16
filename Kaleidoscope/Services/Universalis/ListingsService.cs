@@ -339,45 +339,6 @@ public sealed class ListingsService : IDisposable, IService
     }
 
     /// <summary>
-    /// Gets all cached listings for an item across all worlds.
-    /// </summary>
-    public IEnumerable<ListingsCacheEntry> GetListingsForItem(int itemId)
-    {
-        foreach (var kvp in _listingsCache)
-        {
-            if (kvp.Key.itemId == itemId)
-            {
-                yield return kvp.Value;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Gets all cached listings for a specific world.
-    /// </summary>
-    public IEnumerable<ListingsCacheEntry> GetListingsForWorld(int worldId)
-    {
-        foreach (var kvp in _listingsCache)
-        {
-            if (kvp.Key.worldId == worldId)
-            {
-                yield return kvp.Value;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Checks if an item has fresh (non-stale) listing data.
-    /// </summary>
-    public bool HasFreshListing(int itemId, int worldId)
-    {
-        if (!_listingsCache.TryGetValue((itemId, worldId), out var entry))
-            return false;
-
-        return !entry.IsStale(StaleThreshold);
-    }
-
-    /// <summary>
     /// Gets item IDs that need to be fetched from the API (missing or stale).
     /// </summary>
     /// <param name="itemIds">Item IDs to check.</param>

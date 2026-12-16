@@ -303,8 +303,6 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
                 var characters = _dbService.GetAvailableCharacters(variable);
                 if (characters.Count == 0) continue;
 
-                _cacheService.PopulateAvailableCharacters(variable, characters);
-
                 foreach (var charId in characters)
                 {
                     var points = _dbService.GetPointsSince(variable, charId, cutoffTime);
@@ -335,9 +333,7 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
             {
                 var characters = _dbService.GetAvailableCharacters(variable);
                 if (characters.Count == 0) continue;
-                
-                _cacheService.PopulateAvailableCharacters(variable, characters);
-                
+
                 foreach (var charId in characters)
                 {
                     var points = _dbService.GetPointsSince(variable, charId, cutoffTime);

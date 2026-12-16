@@ -180,10 +180,6 @@ public sealed class PriceTrackingService : IDisposable, IRequiredService
                 return;
             }
 
-            // Pre-populate inventory value cache on background thread
-            // This prevents blocking on main thread when InventoryValueTool first draws
-            _inventoryValuationService.PopulateInventoryValueCache();
-
             // Pre-populate the recent sales cache from the database
             // This ensures outlier detection has reference data immediately
             PopulateRecentSalesCache();

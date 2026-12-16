@@ -5,35 +5,6 @@ namespace Kaleidoscope.Services.Database;
 
 public sealed partial class KaleidoscopeDbService
 {
-
-    public void SaveSaleRecord(int itemId, int worldId, int pricePerUnit, int quantity, bool isHq, int total, string? buyerName = null, DateTime? saleTime = null)
-    {
-        ExecuteWrite("SaveSaleRecord", conn =>
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"
-                    INSERT INTO sale_records (item_id, world_id, price_per_unit, quantity, is_hq, total, timestamp, buyer_name)
-                    VALUES ($iid, $wid, $ppu, $qty, $hq, $total, $time, $buyer)";
-            cmd.Parameters.AddWithValue("$iid", itemId);
-            cmd.Parameters.AddWithValue("$wid", worldId);
-            cmd.Parameters.AddWithValue("$ppu", pricePerUnit);
-            cmd.Parameters.AddWithValue("$qty", quantity);
-            cmd.Parameters.AddWithValue("$hq", isHq ? 1 : 0);
-            cmd.Parameters.AddWithValue("$total", total);
-            cmd.Parameters.AddWithValue("$time", ToUtcTicks(saleTime ?? DateTime.UtcNow));
-            cmd.Parameters.AddWithValue("$buyer", (object?)buyerName ?? DBNull.Value);
-            cmd.ExecuteNonQuery();
-
-            using var trimCmd = conn.CreateCommand();
-            trimCmd.CommandText = StorageSql.TrimSaleRingForKeySql;
-            trimCmd.Parameters.AddWithValue("$iid", itemId);
-            trimCmd.Parameters.AddWithValue("$wid", worldId);
-            trimCmd.Parameters.AddWithValue("$hq", isHq ? 1 : 0);
-            trimCmd.Parameters.AddWithValue("$keep", StorageSql.SaleRingKeep);
-            trimCmd.ExecuteNonQuery();
-        });
-    }
-
     /// <summary>
     /// Saves multiple sale records in a single transaction for better performance.
     /// Reduces lock contention by batching writes together. Rows are stamped with their sale time.
@@ -334,17 +305,6 @@ public sealed partial class KaleidoscopeDbService
             cmd.Parameters.AddWithValue("$id", id);
             var rowsAffected = cmd.ExecuteNonQuery();
             return rowsAffected > 0;
-        });
-    }
-
-    public int GetSaleRecordCount()
-    {
-        return ExecuteRead("GetSaleRecordCount", 0, conn =>
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM sale_records";
-            var result = cmd.ExecuteScalar();
-            return result != null && result != DBNull.Value ? Convert.ToInt32(result) : 0;
         });
     }
 

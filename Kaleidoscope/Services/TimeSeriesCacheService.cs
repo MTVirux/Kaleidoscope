@@ -1,4 +1,3 @@
-using Dalamud.Plugin.Services;
 using Kaleidoscope.Models;
 using Kaleidoscope.Services.Database;
 using Kaleidoscope.Services.Resources.Adapters;
@@ -21,22 +20,12 @@ namespace Kaleidoscope.Services;
 /// </remarks>
 public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
 {
-    private readonly IPluginLog _log;
     private readonly ConfigurationService _configService;
     private readonly KaleidoscopeDbService _dbService;
     private readonly CharacterDataCacheService _characterDataCache;
     private readonly Kaleidoscope.Services.Resources.ResourceStore? _resourceStore;
 
     private readonly ConcurrentDictionary<CacheKey, TimeSeriesCache> _cache = new();
-
-    private readonly ConcurrentDictionary<string, HashSet<ulong>> _availableCharacters = new();
-    private readonly object _availableCharactersLock = new();
-
-    private readonly object _inventoryValueCacheLock = new();
-    private List<(ulong CharacterId, DateTime Timestamp, long TotalValue, long GilValue, long ItemValue)>? _inventoryValueCache;
-    private long _inventoryValueCacheRecordCount;
-    private long? _inventoryValueCacheMaxTimestamp;
-    private DateTime _inventoryValueCacheTime = DateTime.MinValue;
 
     private long _cacheHits;
     private long _cacheMisses;
@@ -53,62 +42,16 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
     public TimeSeriesCacheConfig CacheConfig => _configService.Config.TimeSeriesCacheConfig;
     public long CacheHits => _cacheHits;
     public long CacheMisses => _cacheMisses;
-    public int CachedSeriesCount => _cache.Count;
     public long TotalCachedPoints => _cache.Values.Sum(c => c.PointCount);
 
-    public TimeSeriesCacheService(IPluginLog log, ConfigurationService configService, KaleidoscopeDbService dbService, CharacterDataCacheService characterDataCache,
+    public TimeSeriesCacheService(ConfigurationService configService, KaleidoscopeDbService dbService, CharacterDataCacheService characterDataCache,
         Kaleidoscope.Services.Resources.ResourceStore? resourceStore = null)
     {
-        _log = log;
         _configService = configService;
         _dbService = dbService;
         _characterDataCache = characterDataCache;
         _resourceStore = resourceStore;
         LogService.Debug(LogCategory.Cache, "[TimeSeriesCacheService] Initialized");
-    }
-
-    /// <summary>
-    /// Gets cached points for a variable/character combination.
-    /// Returns empty list if not cached (caller should populate from DB).
-    /// </summary>
-    public IReadOnlyList<(DateTime timestamp, long value)> GetCachedPoints(string variable, ulong characterId)
-    {
-        var key = new CacheKey(variable, characterId);
-        if (_cache.TryGetValue(key, out var cache))
-        {
-            Interlocked.Increment(ref _cacheHits);
-            LogService.Verbose(LogCategory.Cache, $"[Cache HIT] {variable}:{characterId}");
-            return cache.GetPoints();
-        }
-
-        Interlocked.Increment(ref _cacheMisses);
-        LogService.Verbose(LogCategory.Cache, $"[Cache MISS] {variable}:{characterId}");
-        return Array.Empty<(DateTime, long)>();
-    }
-
-    public IReadOnlyList<(DateTime timestamp, long value)> GetCachedPoints(string variable, ulong characterId, DateTime since)
-    {
-        var key = new CacheKey(variable, characterId);
-        if (_cache.TryGetValue(key, out var cache))
-        {
-            Interlocked.Increment(ref _cacheHits);
-            LogService.Verbose(LogCategory.Cache, $"[Cache HIT] {variable}:{characterId} (since {since:HH:mm:ss})");
-            return cache.GetPointsSince(since);
-        }
-
-        Interlocked.Increment(ref _cacheMisses);
-        LogService.Verbose(LogCategory.Cache, $"[Cache MISS] {variable}:{characterId} (since {since:HH:mm:ss})");
-        return Array.Empty<(DateTime, long)>();
-    }
-
-    public (DateTime timestamp, long value)? GetLastCachedPoint(string variable, ulong characterId)
-    {
-        var key = new CacheKey(variable, characterId);
-        if (_cache.TryGetValue(key, out var cache))
-        {
-            return cache.GetLastPoint();
-        }
-        return null;
     }
 
     public IReadOnlyList<(ulong characterId, DateTime timestamp, long value)> GetAllCachedPoints(string variable)
@@ -155,82 +98,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
 
         result.Sort((a, b) => a.Item2.CompareTo(b.Item2));
         return result;
-    }
-
-    /// <summary>
-    /// Gets all cached character series for a variable (for multi-line graphs).
-    /// Names are automatically disambiguated when multiple characters have the same display name.
-    /// </summary>
-    public IReadOnlyList<(ulong characterId, string name, IReadOnlyList<(DateTime ts, long value)> points)> GetAllCachedCharacterSeries(string variable, DateTime? cutoffTime = null)
-    {
-        var result = new List<(ulong, string, IReadOnlyList<(DateTime, long)>)>();
-        var foundAny = false;
-
-        var characterNames = new Dictionary<ulong, string>();
-        var characterPoints = new Dictionary<ulong, IReadOnlyList<(DateTime, long)>>();
-        
-        foreach (var kvp in _cache)
-        {
-            if (kvp.Key.Variable != variable) continue;
-            foundAny = true;
-
-            var characterId = kvp.Key.CharacterId;
-            var name = GetFormattedCharacterName(characterId) ?? $"...{characterId % 1_000_000:D6}";
-            var points = cutoffTime.HasValue
-                ? kvp.Value.GetPointsSince(cutoffTime.Value)
-                : kvp.Value.GetPoints();
-
-            if (points.Count > 0)
-            {
-                characterNames[characterId] = name;
-                characterPoints[characterId] = points;
-            }
-        }
-
-        var nameCounts = characterNames.Values.GroupBy(n => n).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
-        
-        foreach (var (characterId, baseName) in characterNames)
-        {
-            var displayName = baseName;
-            
-            if (nameCounts.Contains(baseName))
-            {
-                // Append last 4 digits of character ID for disambiguation
-                displayName = $"{baseName} (#{characterId % 10000:D4})";
-            }
-            
-            result.Add((characterId, displayName, characterPoints[characterId]));
-        }
-
-        if (foundAny)
-        {
-            Interlocked.Increment(ref _cacheHits);
-            LogService.Verbose(LogCategory.Cache, $"[Cache HIT] GetAllCachedCharacterSeries({variable}) - {result.Count} series");
-        }
-        else
-        {
-            Interlocked.Increment(ref _cacheMisses);
-            LogService.Verbose(LogCategory.Cache, $"[Cache MISS] GetAllCachedCharacterSeries({variable})");
-        }
-
-        return result;
-    }
-
-    public bool IsCached(string variable, ulong characterId)
-    {
-        return _cache.ContainsKey(new CacheKey(variable, characterId));
-    }
-
-    public IReadOnlyList<ulong> GetAvailableCharacters(string variable)
-    {
-        lock (_availableCharactersLock)
-        {
-            if (_availableCharacters.TryGetValue(variable, out var chars))
-            {
-                return chars.ToList();
-            }
-            return Array.Empty<ulong>();
-        }
     }
 
     /// <summary>
@@ -457,15 +324,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
         }
     }
 
-    public IReadOnlyList<string> GetVariablesWithPrefix(string prefix)
-    {
-        return _cache.Keys
-            .Where(k => k.Variable.StartsWith(prefix))
-            .Select(k => k.Variable)
-            .Distinct()
-            .ToList();
-    }
-
     public bool HasDataForVariable(string variable)
     {
         return _cache.Keys.Any(k => k.Variable == variable);
@@ -496,16 +354,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
         cache.AddPoint(ts, value);
         Interlocked.Increment(ref _version);
 
-        lock (_availableCharactersLock)
-        {
-            if (!_availableCharacters.TryGetValue(variable, out var chars))
-            {
-                chars = new HashSet<ulong>();
-                _availableCharacters[variable] = chars;
-            }
-            chars.Add(characterId);
-        }
-
         OnCacheUpdated?.Invoke(variable, characterId);
 
         return true;
@@ -526,32 +374,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
             cache.AddPoint(ts, val);
         }
         Interlocked.Increment(ref _version);
-
-        lock (_availableCharactersLock)
-        {
-            if (!_availableCharacters.TryGetValue(variable, out var chars))
-            {
-                chars = new HashSet<ulong>();
-                _availableCharacters[variable] = chars;
-            }
-            chars.Add(characterId);
-        }
-    }
-
-    public void PopulateAvailableCharacters(string variable, IEnumerable<ulong> characterIds)
-    {
-        lock (_availableCharactersLock)
-        {
-            if (!_availableCharacters.TryGetValue(variable, out var chars))
-            {
-                chars = new HashSet<ulong>();
-                _availableCharacters[variable] = chars;
-            }
-            foreach (var cid in characterIds)
-            {
-                chars.Add(cid);
-            }
-        }
     }
 
     public void SetCharacterName(ulong characterId, string name)
@@ -569,23 +391,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
         _characterDataCache.SetCharacterTimeSeriesColor(characterId, color);
     }
 
-    public void PopulateCharacterNames(IEnumerable<(ulong characterId, string? gameName, string? displayName, uint? timeSeriesColor)> names)
-    {
-        _characterDataCache.PopulateCharacterData(names);
-    }
-
-    public void PopulateCharacterNamesSimple(IEnumerable<(ulong characterId, string? name)> names)
-    {
-        _characterDataCache.PopulateCharacterNamesSimple(names);
-    }
-
-    public void Invalidate(string variable, ulong characterId)
-    {
-        var key = new CacheKey(variable, characterId);
-        if (_cache.TryRemove(key, out _))
-            Interlocked.Increment(ref _version);
-    }
-
     public void InvalidateVariable(string variable)
     {
         var keysToRemove = _cache.Keys.Where(k => k.Variable == variable).ToList();
@@ -595,11 +400,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
             removed |= _cache.TryRemove(key, out _);
         }
 
-        lock (_availableCharactersLock)
-        {
-            _availableCharacters.TryRemove(variable, out _);
-        }
-
         if (removed)
             Interlocked.Increment(ref _version);
     }
@@ -607,10 +407,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
     public void ClearAll()
     {
         _cache.Clear();
-        lock (_availableCharactersLock)
-        {
-            _availableCharacters.Clear();
-        }
         _cacheHits = 0;
         _cacheMisses = 0;
         Interlocked.Increment(ref _version);
@@ -626,14 +422,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
         }
 
         _characterDataCache.RemoveCharacter(characterId);
-
-        lock (_availableCharactersLock)
-        {
-            foreach (var chars in _availableCharacters.Values)
-            {
-                chars.Remove(characterId);
-            }
-        }
 
         if (removed)
             Interlocked.Increment(ref _version);
@@ -672,145 +460,6 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
                 ? (double)_cacheHits / (_cacheHits + _cacheMisses)
                 : 0.0
         };
-    }
-
-    /// <summary>
-    /// Gets or refreshes the inventory value history cache.
-    /// Returns cached data if still valid, otherwise returns null indicating caller should refresh.
-    /// </summary>
-    /// <param name="dbRecordCount">Current DB record count for change detection</param>
-    /// <param name="dbMaxTimestamp">Current DB max timestamp for change detection</param>
-    /// <returns>Cached data if valid, null if refresh needed</returns>
-    public List<(ulong CharacterId, DateTime Timestamp, long TotalValue, long GilValue, long ItemValue)>? GetInventoryValueCache(
-        long dbRecordCount, long? dbMaxTimestamp)
-    {
-        lock (_inventoryValueCacheLock)
-        {
-            // Check if cache is valid
-            if (_inventoryValueCache != null &&
-                _inventoryValueCacheRecordCount == dbRecordCount &&
-                _inventoryValueCacheMaxTimestamp == dbMaxTimestamp)
-            {
-                Interlocked.Increment(ref _cacheHits);
-                LogService.Verbose(LogCategory.Cache, $"[Cache HIT] InventoryValueHistory - {_inventoryValueCache.Count} records");
-                return _inventoryValueCache;
-            }
-
-            Interlocked.Increment(ref _cacheMisses);
-            LogService.Verbose(LogCategory.Cache, "[Cache MISS] InventoryValueHistory");
-            return null;
-        }
-    }
-
-    public void SetInventoryValueCache(
-        List<(ulong CharacterId, DateTime Timestamp, long TotalValue, long GilValue, long ItemValue)> data,
-        long dbRecordCount, long? dbMaxTimestamp)
-    {
-        lock (_inventoryValueCacheLock)
-        {
-            _inventoryValueCache = data;
-            _inventoryValueCacheRecordCount = dbRecordCount;
-            _inventoryValueCacheMaxTimestamp = dbMaxTimestamp;
-            _inventoryValueCacheTime = DateTime.UtcNow;
-        }
-    }
-    
-    /// <summary>
-    /// Updates the inventory value history cache with fresh data, calculating stats automatically.
-    /// Used by background thread when populating cache from DB.
-    /// </summary>
-    public void SetInventoryValueCache(
-        List<(ulong CharacterId, DateTime Timestamp, long TotalValue, long GilValue, long ItemValue)> data)
-    {
-        // Calculate stats from the data
-        long recordCount = data.Count;
-        long? maxTimestamp = null;
-        
-        if (data.Count > 0)
-        {
-            var maxTs = data.Max(d => d.Timestamp);
-            maxTimestamp = maxTs.Ticks;
-        }
-        
-        lock (_inventoryValueCacheLock)
-        {
-            _inventoryValueCache = data;
-            _inventoryValueCacheRecordCount = recordCount;
-            _inventoryValueCacheMaxTimestamp = maxTimestamp;
-            _inventoryValueCacheTime = DateTime.UtcNow;
-        }
-        
-        LogService.Debug(LogCategory.Cache, $"[TimeSeriesCacheService] Inventory value cache populated with {recordCount} records");
-    }
-
-    /// <summary>
-    /// Invalidates the inventory value history cache.
-    /// Call this when data is known to have changed.
-    /// </summary>
-    public void InvalidateInventoryValueCache()
-    {
-        lock (_inventoryValueCacheLock)
-        {
-            _inventoryValueCache = null;
-            _inventoryValueCacheRecordCount = 0;
-            _inventoryValueCacheMaxTimestamp = null;
-        }
-        Interlocked.Increment(ref _version);
-        
-        // Fire event to notify UI that data has changed
-        OnInventoryValueCacheInvalidated?.Invoke();
-    }
-    
-    /// <summary>
-    /// Event fired when inventory value cache is invalidated.
-    /// UI components can subscribe to trigger refresh.
-    /// </summary>
-    public event Action? OnInventoryValueCacheInvalidated;
-
-    /// <summary>
-    /// Gets the cached inventory value history data.
-    /// Returns null if cache is empty (caller should wait for background population).
-    /// This method NEVER hits the database.
-    /// </summary>
-    public List<(ulong CharacterId, DateTime Timestamp, long TotalValue, long GilValue, long ItemValue)>? GetInventoryValueHistoryFromCache()
-    {
-        lock (_inventoryValueCacheLock)
-        {
-            if (_inventoryValueCache != null)
-            {
-                Interlocked.Increment(ref _cacheHits);
-                LogService.Verbose(LogCategory.Cache, $"[Cache HIT] InventoryValueHistory - {_inventoryValueCache.Count} records");
-                return _inventoryValueCache;
-            }
-
-            Interlocked.Increment(ref _cacheMisses);
-            LogService.Verbose(LogCategory.Cache, "[Cache MISS] InventoryValueHistory - cache empty");
-            return null;
-        }
-    }
-    
-    /// <summary>
-    /// Gets the cached inventory value stats (record count and max timestamp).
-    /// Returns (0, null) if cache is empty.
-    /// This method NEVER hits the database.
-    /// </summary>
-    public (long recordCount, long? maxTimestamp) GetInventoryValueStatsFromCache()
-    {
-        lock (_inventoryValueCacheLock)
-        {
-            return (_inventoryValueCacheRecordCount, _inventoryValueCacheMaxTimestamp);
-        }
-    }
-    
-    public bool HasInventoryValueCache
-    {
-        get
-        {
-            lock (_inventoryValueCacheLock)
-            {
-                return _inventoryValueCache != null;
-            }
-        }
     }
 
     public void Dispose()

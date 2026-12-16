@@ -43,11 +43,4 @@ public static class ConfigStatic
     public const int CrystalBaseItemId = 2;
     /// <summary>Offset between crystal tiers (Shard=0, Crystal=6, Cluster=12).</summary>
     public const int CrystalTierOffset = 6;
-    
-    public const int BaseGridColumns = 16;
-    public const int BaseGridRows = 9;
-    
-    public const int SeriesCacheExpirySeconds = 2;
-    public const int InventoryValueCacheSeconds = 30;
-    public const int ListingsCacheSeconds = 300;
 }

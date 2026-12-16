@@ -19,7 +19,6 @@ public sealed class InventoryValuationService : IService, IDisposable
     private readonly ConfigurationService _configService;
     private readonly InventoryCacheService _inventoryCacheService;
     private readonly SalePriceCacheService _salePriceCacheService;
-    private readonly TimeSeriesCacheService _cacheService;
     private readonly KaleidoscopeDbService _dbService;
     private readonly CharacterDataCacheService _characterDataCache;
     private readonly CurrencyTrackerService _currencyTrackerService;
@@ -34,7 +33,6 @@ public sealed class InventoryValuationService : IService, IDisposable
         ConfigurationService configService,
         InventoryCacheService inventoryCacheService,
         SalePriceCacheService salePriceCacheService,
-        TimeSeriesCacheService cacheService,
         KaleidoscopeDbService dbService,
         CharacterDataCacheService characterDataCache,
         CurrencyTrackerService currencyTrackerService,
@@ -45,7 +43,6 @@ public sealed class InventoryValuationService : IService, IDisposable
         _configService = configService;
         _inventoryCacheService = inventoryCacheService;
         _salePriceCacheService = salePriceCacheService;
-        _cacheService = cacheService;
         _dbService = dbService;
         _characterDataCache = characterDataCache;
         _currencyTrackerService = currencyTrackerService;
@@ -222,9 +219,6 @@ public sealed class InventoryValuationService : IService, IDisposable
                 _currencyTrackerService.QueueInventoryValueSample(charId, item, characterName);
             }
 
-            // Re-populate the full cache on background thread so main thread doesn't block
-            PopulateInventoryValueCache();
-
             LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Saved value snapshots for {characterIds.Count} characters (parallel)");
         }
         catch (Exception ex)
@@ -387,24 +381,6 @@ public sealed class InventoryValuationService : IService, IDisposable
         }
 
         return Task.CompletedTask;
-    }
-
-    /// <summary>
-    /// Populates the in-memory inventory value cache from the database.
-    /// This runs on the background thread so the main thread never hits the DB.
-    /// </summary>
-    public void PopulateInventoryValueCache()
-    {
-        try
-        {
-            var historyData = _dbService.GetAllInventoryValueHistory();
-            _cacheService.SetInventoryValueCache(historyData);
-            LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Populated inventory value cache with {historyData.Count} records");
-        }
-        catch (Exception ex)
-        {
-            LogService.Debug(LogCategory.PriceTracking, $"[PriceTracking] Error populating inventory value cache: {ex.Message}");
-        }
     }
 
     /// <summary>

@@ -13,62 +13,6 @@ public static class UniversalisSocketEvents
 }
 
 /// <summary>
-/// Base class for WebSocket messages from Universalis.
-/// Messages are received in BSON format.
-/// </summary>
-public abstract class UniversalisSocketMessage
-{
-    /// <summary>The event type (e.g., "listings/add", "sales/add").</summary>
-    [JsonPropertyName("event")]
-    public string? Event { get; set; }
-}
-
-/// <summary>
-/// WebSocket message for new listings.
-/// </summary>
-public sealed class ListingsAddMessage : UniversalisSocketMessage
-{
-    [JsonPropertyName("item")]
-    public int ItemId { get; set; }
-
-    [JsonPropertyName("world")]
-    public int WorldId { get; set; }
-
-    [JsonPropertyName("listings")]
-    public List<WebSocketListing>? Listings { get; set; }
-}
-
-/// <summary>
-/// WebSocket message for removed listings.
-/// </summary>
-public sealed class ListingsRemoveMessage : UniversalisSocketMessage
-{
-    [JsonPropertyName("item")]
-    public int ItemId { get; set; }
-
-    [JsonPropertyName("world")]
-    public int WorldId { get; set; }
-
-    [JsonPropertyName("listings")]
-    public List<WebSocketListing>? Listings { get; set; }
-}
-
-/// <summary>
-/// WebSocket message for new sales.
-/// </summary>
-public sealed class SalesAddMessage : UniversalisSocketMessage
-{
-    [JsonPropertyName("item")]
-    public int ItemId { get; set; }
-
-    [JsonPropertyName("world")]
-    public int WorldId { get; set; }
-
-    [JsonPropertyName("sales")]
-    public List<WebSocketSale>? Sales { get; set; }
-}
-
-/// <summary>
 /// Listing data from WebSocket messages.
 /// </summary>
 public sealed class WebSocketListing

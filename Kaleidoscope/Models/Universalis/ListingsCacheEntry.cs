@@ -184,12 +184,6 @@ public sealed class ListingsCacheEntry
     }
 
     /// <summary>
-    /// Adds a price with quantity 1 and no listing ID.
-    /// </summary>
-    /// <returns>True if the price was kept.</returns>
-    public bool AddPrice(int price, bool isHq) => AddListing(null, price, 1, isHq);
-
-    /// <summary>
     /// Replaces the prices of one quality, each with quantity 1 and no listing ID.
     /// </summary>
     public void SetPrices(IEnumerable<int> prices, bool isHq)

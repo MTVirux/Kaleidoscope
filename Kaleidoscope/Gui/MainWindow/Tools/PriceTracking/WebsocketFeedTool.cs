@@ -78,8 +78,6 @@ public sealed class WebsocketFeedTool : ToolComponent
 
     private readonly ItemDetailsPopup _itemDetailsPopup;
 
-    private static readonly string[] EventTypeFilters = { "All Events", "Listings Added", "Listings Removed", "Sales" };
-
     private WebsocketFeedSettings Settings => _instanceSettings;
     private PriceTrackingSettings PriceSettings => _configService.Config.PriceTracking;
 

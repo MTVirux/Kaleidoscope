@@ -32,11 +32,6 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
     private SqliteConnection? _connection;
     private SqliteConnection? _readConnection;
     
-    private readonly object _inventoryValueStatsLock = new();
-    private long _cachedInventoryValueRecordCount;
-    private long? _cachedInventoryValueMaxTimestamp;
-    private bool _inventoryValueStatsCacheValid;
-    
     private readonly int _cacheSizeKb;
     
     /// <summary>
