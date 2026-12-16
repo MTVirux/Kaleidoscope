@@ -156,14 +156,14 @@ public sealed class GilFluxTool : ToolComponent
     private const double RebuildDebounceMs = 500;
 
     // Display cache — the filtered+sorted list reused every frame to avoid per-frame LINQ/sort.
-    private List<GilfluxItem> _displayCache = new();
+    // Filtered and sorted rows, built off the draw thread and swapped in by reference.
+    private volatile List<GilfluxItem> _displayCache = new();
     private int _dataVersion;               // bumped whenever _items is replaced (may be off-thread)
-    private int _cachedDataVersion = -1;
-    private string _cacheFilterText = "\0"; // sentinel that never equals a real filter value
-    private bool _cacheCraftedOnly;
-    private int _cacheIgnoredCount = -1;
-    private int _cachePinnedVersion = -1;
+    private DisplayKey? _requestedDisplayKey;
+    private int _displayBuildRunning;
     private int _pinnedVersion;             // bumped whenever the pinned-item selection changes
+    private DateTime _nextIgnorePurgeUtc = DateTime.MinValue;
+    private static readonly TimeSpan IgnorePurgeInterval = TimeSpan.FromSeconds(30);
     private bool _sortInitialized;
 
     // Background rebuild single-flight guard
@@ -325,10 +325,15 @@ public sealed class GilFluxTool : ToolComponent
             return;
         }
 
-        // Purge expired ignores (may change the filter signature below)
-        PurgeExpiredIgnores();
+        // Purge expired ignores now and then (may change the filter signature below)
+        if (DateTime.UtcNow >= _nextIgnorePurgeUtc)
+        {
+            _nextIgnorePurgeUtc = DateTime.UtcNow + IgnorePurgeInterval;
+            PurgeExpiredIgnores();
+        }
 
-        // Rebuild the filtered+sorted display list only when the data or a filter input changed
+        // Rebuild the filtered+sorted display list off the draw thread when the data, a filter
+        // input or the sort changed; until it is ready the previous list keeps drawing.
         EnsureDisplayCache(items, dataVersion);
 
         var displayItems = _displayCache;
@@ -383,7 +388,6 @@ public sealed class GilFluxTool : ToolComponent
                         NotifyToolSettingsChanged();
                 }
                 _sortInitialized = true;
-                SortDisplayCache();
                 sortSpecs.SpecsDirty = false;
             }
 
@@ -451,52 +455,116 @@ public sealed class GilFluxTool : ToolComponent
     }
 
     /// <summary>
-    /// Rebuilds the filtered display list only when the underlying data version or any
-    /// filter input changed; otherwise the cached list is reused unchanged.
+    /// Everything the display list depends on. Ignored-item count is a sufficient proxy (re-ignoring
+    /// an already-ignored item does not change the visible set); pinned changes are tracked via an
+    /// explicit version counter.
     /// </summary>
-    private void EnsureDisplayCache(List<GilfluxItem> items, int dataVersion)
+    private readonly record struct DisplayKey(
+        int DataVersion,
+        string FilterText,
+        bool CraftedOnly,
+        int IgnoredCount,
+        int PinnedVersion,
+        int SortColumn,
+        bool SortAscending);
+
+    /// <summary>Inputs for one background display build, copied on the draw thread.</summary>
+    private sealed class DisplayBuildInput
     {
-        if (_cachedDataVersion == dataVersion && !FilterInputsChanged())
-            return;
-
-        var now = DateTime.UtcNow;
-        var filtered = items.AsEnumerable();
-
-        // Filter crafted-only if enabled (client-side via RecipeLookup sheet)
-        if (_settings.CraftedOnly && _itemDataService != null)
-            filtered = filtered.Where(i => _itemDataService.IsCraftable(i.ItemId));
-
-        // Hide ignored items
-        filtered = filtered.Where(i => !IsItemIgnored(i.ItemId, now));
-
-        // If item picker has selections, only show those
-        if (_settings.PinnedItemIds.Count > 0)
-            filtered = filtered.Where(i => _settings.PinnedItemIds.Contains((uint)i.ItemId));
-
-        // Text search filter
-        if (!string.IsNullOrWhiteSpace(_filterText))
-            filtered = filtered.Where(i => i.ItemName != null && i.ItemName.Contains(_filterText, StringComparison.OrdinalIgnoreCase));
-
-        _displayCache = filtered.ToList();
-        SortDisplayCache();
-
-        _cachedDataVersion = dataVersion;
-        _cacheFilterText = _filterText;
-        _cacheCraftedOnly = _settings.CraftedOnly;
-        _cacheIgnoredCount = _settings.IgnoredItems.Count;
-        _cachePinnedVersion = _pinnedVersion;
+        public required List<GilfluxItem> Items { get; init; }
+        public required string FilterText { get; init; }
+        public required bool CraftedOnly { get; init; }
+        public required HashSet<int> IgnoredIds { get; init; }
+        public required HashSet<uint>? PinnedIds { get; init; }
+        public required int SortColumn { get; init; }
+        public required bool SortAscending { get; init; }
+        public required List<string> Labels { get; init; }
     }
 
     /// <summary>
-    /// Returns true if any filter input has changed since the display cache was last built.
-    /// Ignored-item count is a sufficient proxy (re-ignoring an already-ignored item does not
-    /// change the visible set); pinned changes are tracked via an explicit version counter.
+    /// Starts a background rebuild of the filtered and sorted display list when the data, a filter
+    /// input or the sort changed. Only one build runs at a time; a change arriving meanwhile is
+    /// picked up on a later frame.
     /// </summary>
-    private bool FilterInputsChanged()
-        => _cacheFilterText != _filterText
-           || _cacheCraftedOnly != _settings.CraftedOnly
-           || _cacheIgnoredCount != _settings.IgnoredItems.Count
-           || _cachePinnedVersion != _pinnedVersion;
+    private void EnsureDisplayCache(List<GilfluxItem> items, int dataVersion)
+    {
+        var key = new DisplayKey(
+            dataVersion,
+            _filterText,
+            _settings.CraftedOnly,
+            _settings.IgnoredItems.Count,
+            _pinnedVersion,
+            _settings.SortColumnIndex,
+            _settings.SortAscending);
+        if (_requestedDisplayKey == key)
+            return;
+        if (Interlocked.CompareExchange(ref _displayBuildRunning, 1, 0) != 0)
+            return;
+
+        _requestedDisplayKey = key;
+
+        var now = DateTime.UtcNow;
+        var ignored = new HashSet<int>();
+        foreach (var itemId in _settings.IgnoredItems.Keys)
+        {
+            if (IsItemIgnored(itemId, now))
+                ignored.Add(itemId);
+        }
+
+        var input = new DisplayBuildInput
+        {
+            Items = items,
+            FilterText = _filterText,
+            CraftedOnly = _settings.CraftedOnly,
+            IgnoredIds = ignored,
+            PinnedIds = _settings.PinnedItemIds.Count > 0 ? new HashSet<uint>(_settings.PinnedItemIds) : null,
+            SortColumn = _settings.SortColumnIndex,
+            SortAscending = _settings.SortAscending,
+            Labels = _timeframeLabels,
+        };
+
+        Task.Run(() =>
+        {
+            try
+            {
+                _displayCache = BuildDisplayList(input);
+            }
+            catch (Exception ex)
+            {
+                LogService.Debug(LogCategory.PriceTracking, $"[GilFlux] Display rebuild failed: {ex.Message}");
+            }
+            finally
+            {
+                Volatile.Write(ref _displayBuildRunning, 0);
+            }
+        });
+    }
+
+    /// <summary>Filters and sorts the aggregated items. Runs on a background thread.</summary>
+    private List<GilfluxItem> BuildDisplayList(DisplayBuildInput input)
+    {
+        var filtered = input.Items.AsEnumerable();
+
+        // Filter crafted-only if enabled (client-side via RecipeLookup sheet)
+        if (input.CraftedOnly && _itemDataService != null)
+            filtered = filtered.Where(i => _itemDataService.IsCraftable(i.ItemId));
+
+        // Hide ignored items
+        if (input.IgnoredIds.Count > 0)
+            filtered = filtered.Where(i => !input.IgnoredIds.Contains(i.ItemId));
+
+        // If item picker has selections, only show those
+        if (input.PinnedIds != null)
+            filtered = filtered.Where(i => input.PinnedIds.Contains((uint)i.ItemId));
+
+        // Text search filter
+        if (!string.IsNullOrWhiteSpace(input.FilterText))
+            filtered = filtered.Where(i => i.ItemName != null && i.ItemName.Contains(input.FilterText, StringComparison.OrdinalIgnoreCase));
+
+        var list = filtered.ToList();
+        SortDisplayList(list, input.SortColumn, input.SortAscending, input.Labels);
+        return list;
+    }
 
     /// <summary>
     /// Returns true if the given item is currently ignored.
@@ -575,14 +643,11 @@ public sealed class GilFluxTool : ToolComponent
         _settings.SortAscending = spec.SortDirection == ImGuiSortDirection.Ascending;
     }
 
-    private void SortDisplayCache()
+    private static void SortDisplayList(List<GilfluxItem> list, int colIdx, bool ascending, List<string> labels)
     {
-        if (_settings.SortColumnIndex < 0) return;
+        if (colIdx < 0) return;
 
-        var colIdx = _settings.SortColumnIndex;
-        var ascending = _settings.SortAscending;
-
-        _displayCache.Sort((a, b) =>
+        list.Sort((a, b) =>
         {
             int result;
             if (colIdx == 0)
@@ -593,9 +658,9 @@ public sealed class GilFluxTool : ToolComponent
             {
                 // Dynamic timeframe columns start at index 1
                 var tfIdx = colIdx - 1;
-                if (tfIdx >= 0 && tfIdx < _timeframeLabels.Count)
+                if (tfIdx >= 0 && tfIdx < labels.Count)
                 {
-                    var label = _timeframeLabels[tfIdx];
+                    var label = labels[tfIdx];
                     result = a.GetRanking(label).CompareTo(b.GetRanking(label));
                 }
                 else
