@@ -27,11 +27,16 @@ public sealed class SqlQueryCategory : IConfigCategory
     private string? _classifiedQuery;
     private bool _queryMayChangeData;
 
-    // Query result state
-    private KaleidoscopeDbService.RawQueryResult? _lastResult;
+    // Query result state. Queries, table lists and schemas load on a background thread and are
+    // swapped in by reference; the draw thread only reads them.
+    private volatile KaleidoscopeDbService.RawQueryResult? _lastResult;
+    private volatile bool _queryRunning;
+    private DateTime _queryStartedUtc;
     private string? _selectedTable;
-    private List<string>? _tableNames;
-    private List<(string Name, string Type, bool NotNull, string? DefaultValue, bool IsPrimaryKey)>? _tableSchema;
+    private volatile List<string>? _tableNames;
+    private volatile bool _tableNamesLoading;
+    private volatile List<(string Name, string Type, bool NotNull, string? DefaultValue, bool IsPrimaryKey)>? _tableSchema;
+    private volatile bool _schemaLoading;
 
     // Example queries for quick access
     private static readonly (string Name, string Query)[] ExampleQueries =
@@ -120,7 +125,7 @@ public sealed class SqlQueryCategory : IConfigCategory
         ImGui.Separator();
 
         // Refresh button
-        if (ImGui.Button("Refresh"))
+        if (ImGui.Button("Refresh") && !_tableNamesLoading)
         {
             _tableNames = null;
             _selectedTable = null;
@@ -130,16 +135,41 @@ public sealed class SqlQueryCategory : IConfigCategory
         ImGui.Spacing();
 
         // Load table names if needed
-        _tableNames ??= DbService.GetTableNames();
+        var tableNames = _tableNames;
+        if (tableNames == null)
+        {
+            if (!_tableNamesLoading)
+            {
+                var db = DbService;
+                ConfigUiHelpers.RunBackground(
+                    value => _tableNamesLoading = value,
+                    () => db.GetTableNames(),
+                    names => _tableNames = names,
+                    ex =>
+                    {
+                        // Show an empty list instead of retrying every frame; Refresh tries again.
+                        _tableNames = new List<string>();
+                        LogService.Debug(LogCategory.Database, $"[SqlQuery] Loading table names failed: {ex.Message}");
+                    });
+            }
+            ImGui.TextDisabled("Loading...");
+            return;
+        }
 
         // Table list
-        foreach (var table in _tableNames)
+        foreach (var table in tableNames)
         {
             var isSelected = _selectedTable == table;
-            if (ImGui.Selectable(table, isSelected))
+            if (ImGui.Selectable(table, isSelected) && !_schemaLoading)
             {
                 _selectedTable = table;
-                _tableSchema = DbService.GetTableSchema(table);
+                _tableSchema = null;
+                var db = DbService;
+                ConfigUiHelpers.RunBackground(
+                    value => _schemaLoading = value,
+                    () => db.GetTableSchema(table),
+                    schema => { if (_selectedTable == table) _tableSchema = schema; },
+                    ex => LogService.Debug(LogCategory.Database, $"[SqlQuery] Loading schema for {table} failed: {ex.Message}"));
             }
 
             // Hover tooltip with table description
@@ -166,14 +196,20 @@ public sealed class SqlQueryCategory : IConfigCategory
         }
 
         // Show schema for selected table
-        if (_selectedTable != null && _tableSchema != null)
+        var tableSchema = _tableSchema;
+        if (_selectedTable != null && tableSchema == null && _schemaLoading)
+        {
+            ImGui.Spacing();
+            ImGui.TextDisabled("Loading schema...");
+        }
+        else if (_selectedTable != null && tableSchema != null)
         {
             ImGui.Spacing();
             ImGui.Separator();
             ImGui.TextColored(InfoColor, $"Schema: {_selectedTable}");
             ImGui.Spacing();
 
-            foreach (var col in _tableSchema)
+            foreach (var col in tableSchema)
             {
                 var prefix = col.IsPrimaryKey ? "🔑 " : "   ";
                 var nullStr = col.NotNull ? "" : "?";
@@ -226,7 +262,12 @@ public sealed class SqlQueryCategory : IConfigCategory
 
         // Queries that may delete or change data run only on Ctrl+Click; F5 runs read-only queries only.
         var mayChangeData = QueryMayChangeData();
+        var queryRunning = _queryRunning;
+        if (queryRunning)
+            ImGui.BeginDisabled();
         var executeClicked = ImGui.Button(mayChangeData ? "Execute (Ctrl+Click)###execute" : "Execute (F5)###execute");
+        if (queryRunning)
+            ImGui.EndDisabled();
         if (mayChangeData)
         {
             ImGuiHelpers.CtrlClickTooltip("run this query",
@@ -240,7 +281,7 @@ public sealed class SqlQueryCategory : IConfigCategory
 
         ImGui.SameLine();
 
-        if (ImGui.Button("Clear Results"))
+        if (ImGui.Button("Clear Results") && !_queryRunning)
         {
             _lastResult = null;
         }
@@ -267,61 +308,80 @@ public sealed class SqlQueryCategory : IConfigCategory
         return _queryMayChangeData;
     }
 
+    /// <summary>Runs the query on a background thread so a slow query cannot freeze the game.</summary>
     private void ExecuteQuery()
     {
-        _lastResult = DbService.ExecuteRawQuery(_sqlQuery, _maxRows);
+        if (_queryRunning)
+            return;
+
+        var db = DbService;
+        var sql = _sqlQuery;
+        var maxRows = _maxRows;
+        _queryStartedUtc = DateTime.UtcNow;
+        ConfigUiHelpers.RunBackground(
+            value => _queryRunning = value,
+            () => db.ExecuteRawQuery(sql, maxRows),
+            result => _lastResult = result,
+            ex => _lastResult = new KaleidoscopeDbService.RawQueryResult { Success = false, ErrorMessage = ex.Message });
     }
 
     private void DrawQueryResults()
     {
         ImGui.TextUnformatted("Results");
 
-        if (_lastResult == null)
+        if (_queryRunning)
+        {
+            ImGui.SameLine();
+            ImGui.TextColored(InfoColor, $"Running query... ({(DateTime.UtcNow - _queryStartedUtc).TotalSeconds:F0}s)");
+        }
+
+        var result = _lastResult;
+        if (result == null)
         {
             ImGui.TextColored(NullColor, "No query executed yet.");
             return;
         }
 
         // Status line
-        if (_lastResult.Success)
+        if (result.Success)
         {
-            if (_lastResult.IsSelectQuery)
+            if (result.IsSelectQuery)
             {
-                ImGui.TextColored(SuccessColor, $"✓ {_lastResult.Rows.Count} rows returned in {_lastResult.ExecutionTimeMs:F2}ms");
+                ImGui.TextColored(SuccessColor, $"✓ {result.Rows.Count} rows returned in {result.ExecutionTimeMs:F2}ms");
             }
             else
             {
-                ImGui.TextColored(SuccessColor, $"✓ {_lastResult.RowsAffected} rows affected in {_lastResult.ExecutionTimeMs:F2}ms");
+                ImGui.TextColored(SuccessColor, $"✓ {result.RowsAffected} rows affected in {result.ExecutionTimeMs:F2}ms");
             }
         }
         else
         {
-            ImGui.TextColored(WarningColor, $"✗ Error: {_lastResult.ErrorMessage}");
+            ImGui.TextColored(WarningColor, $"✗ Error: {result.ErrorMessage}");
             return;
         }
 
         // Copy results button
-        if (_lastResult.IsSelectQuery && _lastResult.Rows.Count > 0)
+        if (result.IsSelectQuery && result.Rows.Count > 0)
         {
             ImGui.SameLine();
             if (ImGui.Button("Copy as TSV"))
             {
-                CopyResultsAsTsv();
+                CopyResultsAsTsv(result);
             }
         }
 
         ImGui.Spacing();
 
         // Results table
-        if (_lastResult.IsSelectQuery && _lastResult.Columns.Count > 0)
+        if (result.IsSelectQuery && result.Columns.Count > 0)
         {
-            DrawResultsTable();
+            DrawResultsTable(result);
         }
     }
 
-    private void DrawResultsTable()
+    private void DrawResultsTable(KaleidoscopeDbService.RawQueryResult result)
     {
-        if (_lastResult == null || _lastResult.Columns.Count == 0) return;
+        if (result.Columns.Count == 0) return;
 
         var tableFlags = ImGuiTableFlags.Borders |
                         ImGuiTableFlags.RowBg |
@@ -333,58 +393,74 @@ public sealed class SqlQueryCategory : IConfigCategory
         // Calculate available height for the table
         var availHeight = ImGui.GetContentRegionAvail().Y;
 
-        if (ImGui.BeginTable("##results_table", _lastResult.Columns.Count, tableFlags, new Vector2(0, availHeight)))
+        if (ImGui.BeginTable("##results_table", result.Columns.Count, tableFlags, new Vector2(0, availHeight)))
         {
             // Setup columns
-            foreach (var col in _lastResult.Columns)
+            foreach (var col in result.Columns)
             {
                 ImGui.TableSetupColumn(col, ImGuiTableColumnFlags.None);
             }
             ImGui.TableSetupScrollFreeze(0, 1); // Freeze header row
             ImGui.TableHeadersRow();
 
-            // Draw rows
-            foreach (var row in _lastResult.Rows)
+            // Draw only the rows in view (a query can return up to 10,000 rows)
+            unsafe
             {
-                ImGui.TableNextRow();
-                for (int i = 0; i < row.Count; i++)
+                var clipper = ImGui.ImGuiListClipper();
+                clipper.Begin(result.Rows.Count, -1f);
+                while (clipper.Step())
                 {
-                    ImGui.TableNextColumn();
-                    var value = row[i];
-                    if (value == null)
+                    for (var rowIdx = clipper.DisplayStart; rowIdx < clipper.DisplayEnd; rowIdx++)
                     {
-                        ImGui.TextColored(NullColor, "NULL");
-                    }
-                    else
-                    {
-                        // Truncate long values for display
-                        var displayValue = value.Length > 100 ? value[..100] + "..." : value;
-                        ImGui.TextUnformatted(displayValue);
-
-                        // Show full value in tooltip if truncated
-                        if (value.Length > 100 && ImGui.IsItemHovered())
-                        {
-                            ImGui.SetTooltip(value);
-                        }
+                        if (rowIdx >= 0 && rowIdx < result.Rows.Count)
+                            DrawResultRow(result.Rows[rowIdx]);
                     }
                 }
+                clipper.End();
+                clipper.Destroy();
             }
 
             ImGui.EndTable();
         }
     }
 
-    private void CopyResultsAsTsv()
+    private static void DrawResultRow(List<string?> row)
     {
-        if (_lastResult == null || _lastResult.Columns.Count == 0) return;
+        ImGui.TableNextRow();
+        for (int i = 0; i < row.Count; i++)
+        {
+            ImGui.TableNextColumn();
+            var value = row[i];
+            if (value == null)
+            {
+                ImGui.TextColored(NullColor, "NULL");
+            }
+            else
+            {
+                // Truncate long values for display
+                var displayValue = value.Length > 100 ? value[..100] + "..." : value;
+                ImGui.TextUnformatted(displayValue);
+
+                // Show full value in tooltip if truncated
+                if (value.Length > 100 && ImGui.IsItemHovered())
+                {
+                    ImGui.SetTooltip(value);
+                }
+            }
+        }
+    }
+
+    private static void CopyResultsAsTsv(KaleidoscopeDbService.RawQueryResult result)
+    {
+        if (result.Columns.Count == 0) return;
 
         var sb = new StringBuilder();
 
         // Header row
-        sb.AppendLine(string.Join("\t", _lastResult.Columns));
+        sb.AppendLine(string.Join("\t", result.Columns));
 
         // Data rows
-        foreach (var row in _lastResult.Rows)
+        foreach (var row in result.Rows)
         {
             var values = row.Select(v => v ?? "NULL");
             sb.AppendLine(string.Join("\t", values));

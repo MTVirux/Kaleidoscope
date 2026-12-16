@@ -58,6 +58,28 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
     private int _lastDeletedCount;
     private bool _showDeleteResult;
 
+    // The preview and the backup/delete/compaction run on a background thread. A finished preview
+    // is handed over as one object and applied on the draw thread; notifications are queued for the
+    // draw thread as well.
+    private sealed class PreviewResult
+    {
+        public required List<(ulong characterId, DateTime timestamp, long value)> Points { get; init; }
+        public required int Count { get; init; }
+        public required long EstimatedBytes { get; init; }
+        public required DateTime? Earliest { get; init; }
+        public required DateTime? Latest { get; init; }
+        public required bool KeepDeleteResult { get; init; }
+    }
+
+    private PreviewResult? _pendingPreview;
+    private int _previewGeneration;
+    private volatile bool _previewLoading;
+    private volatile bool _deleteRunning;
+    private volatile string? _deleteProgress;
+    private DateTime _deleteStartedUtc;
+    private volatile bool _refreshPreviewAfterDelete;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _uiActions = new();
+
     // Manual retention cleanup state
     private bool _retentionCleanupRunning;
     private int? _retentionCleanupResult;
@@ -886,8 +908,40 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         ImGui.Unindent();
     }
 
+    /// <summary>
+    /// Applies work finished on background threads: queued notifications, a completed preview, and
+    /// the preview refresh that follows a delete. Draw thread only.
+    /// </summary>
+    private void ApplyBackgroundResults()
+    {
+        while (_uiActions.TryDequeue(out var action))
+        {
+            try { action(); }
+            catch (Exception ex) { LogService.Debug(LogCategory.UI, $"[StorageCategory] UI action failed: {ex.Message}"); }
+        }
+
+        var preview = Interlocked.Exchange(ref _pendingPreview, null);
+        if (preview != null)
+        {
+            _previewPoints = preview.Points;
+            _deleteStats = (preview.Count, preview.EstimatedBytes);
+            _cachedDataRange = (preview.Earliest, preview.Latest);
+            _previewCurrentPage = 0;
+            if (!preview.KeepDeleteResult)
+                _showDeleteResult = false;
+        }
+
+        if (_refreshPreviewAfterDelete)
+        {
+            _refreshPreviewAfterDelete = false;
+            RefreshPreview(keepDeleteResult: true);
+        }
+    }
+
     private void DrawDataCleanupSection()
     {
+        ApplyBackgroundResults();
+
         if (!ImGui.CollapsingHeader("Data Cleanup##StorageCleanup"))
             return;
 
@@ -1077,6 +1131,11 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         ImGui.SameLine();
         ImGui.TextColored(new System.Numerics.Vector4(0.7f, 0.7f, 0.7f, 1.0f),
             $"(~{FormatUtils.FormatByteSize(_deleteStats.estimatedBytes)} storage)");
+        if (_previewLoading)
+        {
+            ImGui.SameLine();
+            ImGui.TextDisabled("Updating preview...");
+        }
 
         if (_deleteStats.count == 0)
         {
@@ -1176,7 +1235,7 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         {
             ImGui.Indent();
             ImGui.TextColored(new System.Numerics.Vector4(1.0f, 0.8f, 0.4f, 1.0f),
-                "⚠ VACUUM can take several seconds on large databases and may cause brief UI freezes.");
+                "⚠ VACUUM can take a while on large databases; it runs in the background.");
             ImGui.Unindent();
         }
         ImGuiHelpers.HelpMarker(
@@ -1184,12 +1243,20 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             "VACUUM rewrites the database to reclaim unused space.\n\n" +
             "• Recommended after large deletions\n" +
             "• Can be slow on large databases (100MB+)\n" +
-            "• May cause brief UI freezes during execution", sameLine: true, wrapMultiplier: 25f);
+            "• Runs in the background; saving new data waits until it finishes", sameLine: true, wrapMultiplier: 25f);
 
         ImGui.Spacing();
 
+        // Progress of a running backup/delete/compaction
+        var deleteProgress = _deleteProgress;
+        if (_deleteRunning && deleteProgress != null)
+        {
+            ImGui.TextColored(new System.Numerics.Vector4(0.6f, 0.8f, 1.0f, 1.0f),
+                $"{deleteProgress} ({(DateTime.UtcNow - _deleteStartedUtc).TotalSeconds:F0}s)");
+        }
+
         // Delete button
-        var canDelete = _deleteStats.count > 0 && HasValidSelection();
+        var canDelete = _deleteStats.count > 0 && HasValidSelection() && !_deleteRunning && !_previewLoading;
         if (!canDelete)
             ImGui.BeginDisabled();
 
@@ -1283,12 +1350,20 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         }
     }
 
-    private void RefreshPreview()
+    /// <summary>
+    /// Reloads the cleanup preview (available range, count, size and points) on a background thread.
+    /// Inputs are read here on the draw thread; a newer request supersedes an older one still running.
+    /// </summary>
+    private void RefreshPreview(bool keepDeleteResult = false)
     {
+        var generation = Interlocked.Increment(ref _previewGeneration);
+
         var variableNames = GetSelectedVariableNames();
         if (variableNames.Count == 0)
         {
-            _previewPoints.Clear();
+            Volatile.Write(ref _pendingPreview, null);
+            _previewLoading = false;
+            _previewPoints = new List<(ulong characterId, DateTime timestamp, long value)>();
             _previewCurrentPage = 0;
             _deleteStats = (0, 0);
             _cachedDataRange = (null, null);
@@ -1298,51 +1373,85 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         var characterId = _cleanupCharacterCombo?.IsAllSelected == true ? (ulong?)null : _cleanupCharacterCombo?.SelectedCharacterId;
         var start = _startDatePicker?.SelectedDateTime ?? DateTime.MinValue;
         var end = _endDatePicker?.SelectedDateTime ?? DateTime.MaxValue;
+        var service = _currencyTrackerService;
 
-        // Refresh cached data range
-        DateTime? earliest = null;
-        DateTime? latest = null;
-        foreach (var varName in variableNames)
+        _previewLoading = true;
+        _ = Task.Run(() =>
         {
-            var dataRange = _currencyTrackerService.DbService.GetDataTimeRange(varName);
-            if (dataRange.HasValue)
+            try
             {
-                if (!earliest.HasValue || dataRange.Value.earliest < earliest.Value)
-                    earliest = dataRange.Value.earliest;
-                if (!latest.HasValue || dataRange.Value.latest > latest.Value)
-                    latest = dataRange.Value.latest;
+                // Available data range
+                DateTime? earliest = null;
+                DateTime? latest = null;
+                foreach (var varName in variableNames)
+                {
+                    if (generation != Volatile.Read(ref _previewGeneration))
+                        return;
+                    var dataRange = service.DbService.GetDataTimeRange(varName);
+                    if (dataRange.HasValue)
+                    {
+                        if (!earliest.HasValue || dataRange.Value.earliest < earliest.Value)
+                            earliest = dataRange.Value.earliest;
+                        if (!latest.HasValue || dataRange.Value.latest > latest.Value)
+                            latest = dataRange.Value.latest;
+                    }
+                }
+
+                // Delete stats
+                int totalCount = 0;
+                long totalBytes = 0;
+                foreach (var varName in variableNames)
+                {
+                    if (generation != Volatile.Read(ref _previewGeneration))
+                        return;
+                    var stats = service.CountPointsInRangeByVariable(varName, characterId, start, end);
+                    totalCount += stats.count;
+                    totalBytes += stats.estimatedBytes;
+                }
+
+                // Combine points from all variables (player + retainer), newest first
+                var points = new List<(ulong characterId, DateTime timestamp, long value)>();
+                foreach (var varName in variableNames)
+                {
+                    if (generation != Volatile.Read(ref _previewGeneration))
+                        return;
+                    points.AddRange(service.GetPointsInRangeByVariable(varName, characterId, start, end));
+                }
+                points.Sort((a, b) => b.timestamp.CompareTo(a.timestamp));
+
+                if (generation == Volatile.Read(ref _previewGeneration))
+                {
+                    Volatile.Write(ref _pendingPreview, new PreviewResult
+                    {
+                        Points = points,
+                        Count = totalCount,
+                        EstimatedBytes = totalBytes,
+                        Earliest = earliest,
+                        Latest = latest,
+                        KeepDeleteResult = keepDeleteResult,
+                    });
+                }
             }
-        }
-        _cachedDataRange = (earliest, latest);
-
-        // Refresh cached delete stats
-        int totalCount = 0;
-        long totalBytes = 0;
-        foreach (var varName in variableNames)
-        {
-            var stats = _currencyTrackerService.CountPointsInRangeByVariable(varName, characterId, start, end);
-            totalCount += stats.count;
-            totalBytes += stats.estimatedBytes;
-        }
-        _deleteStats = (totalCount, totalBytes);
-
-        // Combine points from all variables (player + retainer)
-        _previewPoints.Clear();
-        foreach (var varName in variableNames)
-        {
-            var points = _currencyTrackerService.GetPointsInRangeByVariable(varName, characterId, start, end);
-            _previewPoints.AddRange(points);
-        }
-        
-        // Sort by timestamp descending
-        _previewPoints.Sort((a, b) => b.timestamp.CompareTo(a.timestamp));
-        
-        _previewCurrentPage = 0;
-        _showDeleteResult = false;
+            catch (Exception ex)
+            {
+                LogService.Debug(LogCategory.Database, $"[StorageCategory] Cleanup preview failed: {ex.Message}");
+            }
+            finally
+            {
+                if (generation == Volatile.Read(ref _previewGeneration))
+                    _previewLoading = false;
+            }
+        });
     }
 
+    /// <summary>
+    /// Backs up (if chosen), deletes and compacts (if chosen) on a background thread, reporting the
+    /// current step under the Delete button. Inputs are read here on the draw thread.
+    /// </summary>
     private void ExecuteDelete()
     {
+        if (_deleteRunning) return;
+
         var variableNames = GetSelectedVariableNames();
         if (variableNames.Count == 0) return;
 
@@ -1350,51 +1459,72 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         var characterId = _cleanupCharacterCombo?.IsAllSelected == true ? (ulong?)null : _cleanupCharacterCombo?.SelectedCharacterId;
         var start = _startDatePicker?.SelectedDateTime ?? DateTime.MinValue;
         var end = _endDatePicker?.SelectedDateTime ?? DateTime.MaxValue;
+        var backup = _backupBeforeDelete;
+        var vacuum = _vacuumAfterDelete;
+        var service = _currencyTrackerService;
 
         _lastBackupPath = null;
         _lastDeletedCount = 0;
+        _showDeleteResult = false;
+        _deleteStartedUtc = DateTime.UtcNow;
+        _deleteProgress = backup ? "Backing up data to CSV..." : "Deleting data points...";
+        _deleteRunning = true;
 
-        try
+        _ = Task.Run(() =>
         {
-            // Backup if requested - export all variables to a single CSV
-            if (_backupBeforeDelete)
+            try
             {
-                // Use the first variable name for the backup filename, but include all data
-                _lastBackupPath = _currencyTrackerService.ExportPointsInRangeByVariablesToCsv(variableNames, characterId, start, end);
-                if (string.IsNullOrEmpty(_lastBackupPath))
+                // Backup if requested - export all variables to a single CSV
+                string? backupPath = null;
+                if (backup)
                 {
-                    _messageService.NotificationMessage("Failed to create backup. Deletion cancelled.", NotificationType.Error);
-                    return;
+                    backupPath = service.ExportPointsInRangeByVariablesToCsv(variableNames, characterId, start, end);
+                    if (string.IsNullOrEmpty(backupPath))
+                    {
+                        _uiActions.Enqueue(() => _messageService.NotificationMessage("Failed to create backup. Deletion cancelled.", NotificationType.Error));
+                        return;
+                    }
                 }
-            }
 
-            // Delete from all variables (player + retainer)
-            foreach (var varName in variableNames)
+                // Delete from all variables (player + retainer)
+                var deleted = 0;
+                for (var i = 0; i < variableNames.Count; i++)
+                {
+                    _deleteProgress = variableNames.Count > 1
+                        ? $"Deleting data points ({i + 1} of {variableNames.Count})..."
+                        : "Deleting data points...";
+                    deleted += service.DeletePointsInRangeByVariable(variableNames[i], characterId, start, end);
+                }
+
+                // Vacuum if requested
+                if (vacuum && deleted > 0)
+                {
+                    _deleteProgress = "Reclaiming disk space (VACUUM)...";
+                    service.Vacuum();
+                }
+
+                var message = $"Deleted {deleted:N0} data points for {displayName}.";
+                if (!string.IsNullOrEmpty(backupPath))
+                    message += " Backup saved.";
+
+                _uiActions.Enqueue(() =>
+                {
+                    _lastBackupPath = backupPath;
+                    _lastDeletedCount = deleted;
+                    _showDeleteResult = true;
+                    _messageService.NotificationMessage(message, NotificationType.Success);
+                });
+                _refreshPreviewAfterDelete = true;
+            }
+            catch (Exception ex)
             {
-                _lastDeletedCount += _currencyTrackerService.DeletePointsInRangeByVariable(varName, characterId, start, end);
+                _uiActions.Enqueue(() => _messageService.NotificationMessage(ex, "Failed to delete data points.", NotificationType.Error));
             }
-
-            // Vacuum if requested
-            if (_vacuumAfterDelete && _lastDeletedCount > 0)
+            finally
             {
-                _currencyTrackerService.Vacuum();
+                _deleteProgress = null;
+                _deleteRunning = false;
             }
-
-            // Show notification
-            var message = $"Deleted {_lastDeletedCount:N0} data points for {displayName}.";
-            if (!string.IsNullOrEmpty(_lastBackupPath))
-            {
-                message += $" Backup saved.";
-            }
-            _messageService.NotificationMessage(message, NotificationType.Success);
-
-            // Refresh preview
-            RefreshPreview();
-            _showDeleteResult = true;
-        }
-        catch (Exception ex)
-        {
-            _messageService.NotificationMessage(ex, "Failed to delete data points.", NotificationType.Error);
-        }
+        });
     }
 }

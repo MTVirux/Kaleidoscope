@@ -19,6 +19,11 @@ public sealed class DataCategory : IConfigCategory
     private readonly ConfigurationService _configService;
     private readonly ResourceStore _resourceStore;
 
+    // Export, clear and sanitize run on a background thread; one at a time, with a status line.
+    private volatile bool _operationRunning;
+    private volatile string? _operationStatus;
+    private DateTime _operationStartedUtc;
+
     public DataCategory(
         CurrencyTrackerService currencyTrackerService,
         ConfigurationService configService,
@@ -37,17 +42,17 @@ public sealed class DataCategory : IConfigCategory
         ImGui.TextUnformatted("Data Management");
         ImGui.Separator();
         var hasDb = _currencyTrackerService.HasDb;
+        var running = _operationRunning;
+        if (running)
+            ImGui.BeginDisabled();
+
         if (ImGui.Button("Export Gil CSV") && hasDb)
         {
-            try
+            RunOperation("Exporting Gil CSV...", () =>
             {
                 var fileName = _currencyTrackerService.ExportCsv(TrackedDataType.Gil);
-                if (!string.IsNullOrEmpty(fileName)) ImGui.TextUnformatted($"Exported to {fileName}");
-            }
-            catch (Exception ex)
-            {
-                LogService.Error(LogCategory.UI, "Failed to export CSV", ex);
-            }
+                return string.IsNullOrEmpty(fileName) ? "Export produced no file." : $"Exported to {fileName}";
+            }, "Failed to export CSV");
         }
 
         if (hasDb)
@@ -63,10 +68,57 @@ public sealed class DataCategory : IConfigCategory
             }
         }
 
-        ConfigUiHelpers.ConfirmPopup("config_clear_db_confirm", "This will permanently delete ALL data from the database (simulating a fresh install). Proceed?", () => { try { _currencyTrackerService.ClearAllData(); _resourceStore.Clear(); LogService.Info(LogCategory.UI, "Cleared all Kaleidoscope data"); } catch (Exception ex) { LogService.Error(LogCategory.UI, "Failed to clear data", ex); } });
+        if (running)
+            ImGui.EndDisabled();
 
-        ConfigUiHelpers.ConfirmPopup("config_sanitize_db_confirm", "This will remove data for characters that do not have a stored name association. Proceed?", () => { try { var count = _currencyTrackerService.CleanUnassociatedCharacters(); LogService.Info(LogCategory.UI, $"Cleaned {count} unassociated character records"); } catch (Exception ex) { LogService.Error(LogCategory.UI, "Failed to sanitize data", ex); } });
+        // Status of the running or last operation
+        var status = _operationStatus;
+        if (status != null)
+        {
+            ImGui.TextDisabled(running
+                ? $"{status} ({(DateTime.UtcNow - _operationStartedUtc).TotalSeconds:F0}s)"
+                : status);
+        }
 
+        ConfigUiHelpers.ConfirmPopup("config_clear_db_confirm", "This will permanently delete ALL data from the database (simulating a fresh install). Proceed?", () =>
+            RunOperation("Clearing all data...", () =>
+            {
+                _currencyTrackerService.ClearAllData();
+                _resourceStore.Clear();
+                LogService.Info(LogCategory.UI, "Cleared all Kaleidoscope data");
+                return "Cleared all data.";
+            }, "Failed to clear data"));
+
+        ConfigUiHelpers.ConfirmPopup("config_sanitize_db_confirm", "This will remove data for characters that do not have a stored name association. Proceed?", () =>
+            RunOperation("Removing unassociated characters...", () =>
+            {
+                var count = _currencyTrackerService.CleanUnassociatedCharacters();
+                LogService.Info(LogCategory.UI, $"Cleaned {count} unassociated character records");
+                return $"Cleaned {count} unassociated character records.";
+            }, "Failed to sanitize data"));
+
+    }
+
+    /// <summary>
+    /// Runs a database operation on a background thread so it cannot freeze the game, showing
+    /// <paramref name="progress"/> while it runs and the returned text when it finishes.
+    /// </summary>
+    private void RunOperation(string progress, Func<string> work, string errorText)
+    {
+        if (_operationRunning)
+            return;
+
+        _operationStatus = progress;
+        _operationStartedUtc = DateTime.UtcNow;
+        ConfigUiHelpers.RunBackground(
+            value => _operationRunning = value,
+            work,
+            result => _operationStatus = result,
+            ex =>
+            {
+                _operationStatus = $"{errorText}: {ex.Message}";
+                LogService.Error(LogCategory.UI, errorText, ex);
+            });
     }
 
     private void DrawDatabaseSettings()
