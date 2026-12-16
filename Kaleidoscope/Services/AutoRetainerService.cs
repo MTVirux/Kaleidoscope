@@ -1,5 +1,6 @@
 using Dalamud.Plugin;
 using Dalamud.Plugin.Ipc;
+using Dalamud.Plugin.Services;
 using Kaleidoscope.Services.Common;
 using Newtonsoft.Json.Linq;
 using OtterGui.Services;
@@ -39,6 +40,51 @@ public record AutoRetainerCharacterData(
     long FCGil = 0);
 
 /// <summary>
+/// Immutable AutoRetainer data shared by every consumer, so tools never call AutoRetainer's
+/// per-character IPC while drawing. Lists and dictionaries must not be modified.
+/// </summary>
+public sealed record AutoRetainerSnapshot
+{
+    public static readonly AutoRetainerSnapshot Empty = new(new List<AutoRetainerCharacterData>(), new List<ulong>(), null);
+
+    public AutoRetainerSnapshot(
+        List<AutoRetainerCharacterData> characters,
+        List<ulong> registeredCids,
+        Dictionary<ulong, HashSet<string>>? enabledRetainers)
+    {
+        Characters = characters;
+        RegisteredCids = registeredCids;
+        EnabledRetainers = enabledRetainers;
+    }
+
+    /// <summary>Registered characters with data, in AutoRetainer's order.</summary>
+    public List<AutoRetainerCharacterData> Characters
+    {
+        get;
+        init
+        {
+            field = value;
+            var worlds = new Dictionary<ulong, string>(value.Count);
+            foreach (var c in value)
+            {
+                if (!string.IsNullOrEmpty(c.World))
+                    worlds[c.CID] = c.World;
+            }
+            CharacterWorlds = worlds;
+        }
+    }
+
+    /// <summary>Registered character IDs in AutoRetainer's order.</summary>
+    public IReadOnlyList<ulong> RegisteredCids { get; init; }
+
+    /// <summary>Character ID to home world name, for characters AutoRetainer knows a world for.</summary>
+    public IReadOnlyDictionary<ulong, string> CharacterWorlds { get; private init; } = new Dictionary<ulong, string>();
+
+    /// <summary>Enabled retainer names per character, or null if unavailable.</summary>
+    public Dictionary<ulong, HashSet<string>>? EnabledRetainers { get; init; }
+}
+
+/// <summary>
 /// IPC service for communicating with AutoRetainer plugin.
 /// Provides access to character data and control capabilities via IPC.
 /// </summary>
@@ -71,15 +117,144 @@ public sealed class AutoRetainerService : IDisposable, IService
     private ICallGateSubscriber<string, bool>? _relog;
     
     private bool _initialized = false;
-    private Timer? _retryTimer;
-    private const int RetryIntervalMs = 5000;
 
-    public bool IsAvailable { get; private set; } = false;
+    private readonly IFramework _framework;
 
-    public AutoRetainerService(IDalamudPluginInterface pluginInterface)
+    // While AutoRetainer is unavailable (not installed, not loaded yet, or an IPC call failed), the
+    // connection is retried on this interval from the framework thread, without a Refresh click.
+    private static readonly TimeSpan RetryInterval = TimeSpan.FromSeconds(5);
+    private DateTime _nextRetry = DateTime.MinValue;
+
+    // Every tool and service reads AutoRetainer data from one shared snapshot. It is rebuilt on
+    // the framework thread on this interval (or on request), a few characters per tick, so no
+    // draw call ever waits on AutoRetainer's per-character IPC.
+    private static readonly TimeSpan SnapshotRefreshInterval = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan SnapshotTickBudget = TimeSpan.FromMilliseconds(1);
+    private DateTime _nextSnapshotRefresh = DateTime.MinValue;
+    private volatile bool _snapshotRefreshRequested;
+    private SnapshotBuild? _snapshotBuild;
+    private volatile AutoRetainerSnapshot _snapshot = AutoRetainerSnapshot.Empty;
+    private long _snapshotVersion;
+
+    private sealed class SnapshotBuild
+    {
+        public required List<ulong> Cids { get; init; }
+        public int Next { get; set; }
+        public List<AutoRetainerCharacterData> Characters { get; } = new();
+    }
+
+    private volatile bool _isAvailable;
+    public bool IsAvailable
+    {
+        get => _isAvailable;
+        private set => _isAvailable = value;
+    }
+
+    /// <summary>
+    /// The latest AutoRetainer data shared by every consumer. Never null; empty until the first
+    /// refresh completes or while AutoRetainer is unavailable. Safe to read from any thread.
+    /// </summary>
+    public AutoRetainerSnapshot Snapshot => _snapshot;
+
+    /// <summary>Incremented each time a new snapshot is published.</summary>
+    public long SnapshotVersion => Interlocked.Read(ref _snapshotVersion);
+
+    private long _characterLayoutVersion;
+
+    /// <summary>
+    /// Incremented only when the registered characters, their order or their worlds change, so
+    /// tables and graphs that group or sort by them refresh only then.
+    /// </summary>
+    public long CharacterLayoutVersion => Interlocked.Read(ref _characterLayoutVersion);
+
+    public AutoRetainerService(IDalamudPluginInterface pluginInterface, IFramework framework)
     {
         _pluginInterface = pluginInterface;
+        _framework = framework;
         Initialize();
+        _framework.Update += OnFrameworkUpdate;
+    }
+
+    private void OnFrameworkUpdate(IFramework framework)
+    {
+        var now = DateTime.UtcNow;
+
+        if (!IsAvailable)
+        {
+            if (now >= _nextRetry)
+            {
+                _nextRetry = now + RetryInterval;
+                TryReconnect();
+            }
+            return;
+        }
+
+        if (_snapshotBuild == null)
+        {
+            if (!_snapshotRefreshRequested && now < _nextSnapshotRefresh)
+                return;
+
+            _snapshotRefreshRequested = false;
+            _nextSnapshotRefresh = now + SnapshotRefreshInterval;
+
+            var cids = FetchRegisteredCharacterIds();
+            if (cids == null)
+                return; // Marked unavailable; retried above
+
+            _snapshotBuild = new SnapshotBuild { Cids = cids };
+        }
+
+        // Fetch a few characters per tick, within a small time budget, so the work is spread over
+        // frames instead of stalling one.
+        var build = _snapshotBuild;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        do
+        {
+            if (build.Next >= build.Cids.Count)
+                break;
+
+            var charData = GetFullCharacterData(build.Cids[build.Next++]);
+            if (charData != null && !string.IsNullOrEmpty(charData.Name))
+                build.Characters.Add(charData);
+        }
+        while (sw.Elapsed < SnapshotTickBudget);
+
+        if (build.Next < build.Cids.Count)
+            return;
+
+        _snapshotBuild = null;
+        var enabledRetainers = SafeInvoke(_getEnabledRetainers);
+        PublishSnapshot(new AutoRetainerSnapshot(build.Characters, build.Cids, enabledRetainers));
+    }
+
+    private void PublishSnapshot(AutoRetainerSnapshot snapshot)
+    {
+        var previous = _snapshot;
+        _snapshot = snapshot;
+        Interlocked.Increment(ref _snapshotVersion);
+
+        if (!previous.RegisteredCids.SequenceEqual(snapshot.RegisteredCids) ||
+            previous.CharacterWorlds.Count != snapshot.CharacterWorlds.Count ||
+            snapshot.CharacterWorlds.Any(kvp => !previous.CharacterWorlds.TryGetValue(kvp.Key, out var w) || w != kvp.Value))
+        {
+            Interlocked.Increment(ref _characterLayoutVersion);
+        }
+    }
+
+    /// <summary>Rebuilds the snapshot on the next framework ticks instead of waiting for the interval.</summary>
+    public void RequestSnapshotRefresh() => _snapshotRefreshRequested = true;
+
+    /// <summary>
+    /// Marks AutoRetainer unavailable after an IPC failure. The framework tick retries the
+    /// connection every <see cref="RetryInterval"/>.
+    /// </summary>
+    private void MarkUnavailable()
+    {
+        IsAvailable = false;
+        _snapshotBuild = null;
+        _nextRetry = DateTime.UtcNow + RetryInterval;
+        if (_snapshot.Characters.Count > 0 || _snapshot.RegisteredCids.Count > 0)
+            PublishSnapshot(AutoRetainerSnapshot.Empty);
     }
 
     private void Initialize()
@@ -114,81 +289,73 @@ public sealed class AutoRetainerService : IDisposable, IService
             
             try
             {
-                var cids = _getRegisteredCIDs.InvokeFunc();
+                _getRegisteredCIDs.InvokeFunc();
                 IsAvailable = true;
-                StopRetryTimer();
+                RequestSnapshotRefresh();
             }
             catch (Exception)
             {
-                IsAvailable = false;
-                StartRetryTimer();
+                MarkUnavailable();
             }
-            
+
             _initialized = true;
         }
         catch (Exception)
         {
-            IsAvailable = false;
-            StartRetryTimer();
+            MarkUnavailable();
         }
-    }
-
-    private void StartRetryTimer()
-    {
-        if (_retryTimer != null) return;
-        
-        _retryTimer = new Timer(_ => TryReconnect(), null, RetryIntervalMs, RetryIntervalMs);
-    }
-
-    private void StopRetryTimer()
-    {
-        if (_retryTimer == null) return;
-        
-        _retryTimer.Dispose();
-        _retryTimer = null;
     }
 
     private void TryReconnect()
     {
-        if (IsAvailable) 
-        {
-            StopRetryTimer();
-            return;
-        }
+        if (IsAvailable) return;
 
         try
         {
-            // Re-create subscribers in case AutoRetainer was loaded after us
+            // Re-create subscribers in case AutoRetainer was loaded (or reloaded) after us
             _getRegisteredCIDs = _pluginInterface.GetIpcSubscriber<List<ulong>>("AutoRetainer.GetRegisteredCIDs");
-            
-            var cids = _getRegisteredCIDs.InvokeFunc();
-            IsAvailable = true;
-            StopRetryTimer();
-            
+            _getRegisteredCIDs.InvokeFunc();
+
+            LogService.Debug(LogCategory.AutoRetainer, "[AutoRetainer] IPC available again");
+
             // Re-initialize all subscribers now that AutoRetainer is available
             _initialized = false;
             Initialize();
         }
         catch
         {
-            // Still not available, timer will try again
+            // Still not available; the framework tick tries again
         }
     }
 
-    public List<ulong>? GetRegisteredCharacterIds()
+    /// <summary>
+    /// Calls AutoRetainer for the registered character IDs. A failure marks the IPC unavailable,
+    /// which the framework tick retries automatically.
+    /// </summary>
+    private List<ulong>? FetchRegisteredCharacterIds()
     {
         if (!IsAvailable || _getRegisteredCIDs == null) return null;
-        
+
         try
         {
-            var cids = _getRegisteredCIDs.InvokeFunc();
-            return cids;
+            return _getRegisteredCIDs.InvokeFunc() ?? new List<ulong>();
         }
-        catch (Exception)
+        catch (Exception ex)
         {
-            IsAvailable = false;
+            LogService.Debug(LogCategory.AutoRetainer, $"[AutoRetainer] GetRegisteredCIDs failed, retrying in {RetryInterval.TotalSeconds:F0}s: {ex.Message}");
+            MarkUnavailable();
             return null;
         }
+    }
+
+    /// <summary>
+    /// AutoRetainer's registered character IDs in its own order, from the shared snapshot.
+    /// Returns null while AutoRetainer is unavailable.
+    /// </summary>
+    public List<ulong>? GetRegisteredCharacterIds()
+    {
+        if (!IsAvailable) return null;
+        return new List<ulong>(_snapshot.RegisteredCids);
     }
 
     /// <summary>
@@ -285,38 +452,22 @@ public sealed class AutoRetainerService : IDisposable, IService
 
     public List<(string Name, string World, long Gil, ulong CID)> GetAllCharacterData()
     {
-        return GetAllFullCharacterData()
+        return _snapshot.Characters
             .Select(c => (c.Name, c.World, c.Gil, c.CID))
             .ToList();
     }
 
-    public List<AutoRetainerCharacterData> GetAllFullCharacterData()
-    {
-        var result = new List<AutoRetainerCharacterData>();
-        
-        var cids = GetRegisteredCharacterIds();
-        if (cids == null || cids.Count == 0)
-        {
-            return result;
-        }
-        
-        
-        foreach (var cid in cids)
-        {
-            var charData = GetFullCharacterData(cid);
-            if (charData != null && !string.IsNullOrEmpty(charData.Name))
-            {
-                result.Add(charData);
-            }
-        }
-        
-        return result;
-    }
+    /// <summary>
+    /// Every registered character's data from the shared snapshot (no IPC). The list is shared
+    /// between callers and must not be modified.
+    /// </summary>
+    public List<AutoRetainerCharacterData> GetAllFullCharacterData() => _snapshot.Characters;
 
     public void Refresh()
     {
         _initialized = false;
         Initialize();
+        RequestSnapshotRefresh();
     }
 
     private T? SafeInvoke<T>(ICallGateSubscriber<T>? subscriber) where T : class
@@ -358,8 +509,9 @@ public sealed class AutoRetainerService : IDisposable, IService
     public long? GetClosestRetainerVentureSecondsRemaining(ulong cid)
         => SafeInvokeNullable(_getClosestRetainerVentureSecondsRemaining, cid);
 
+    /// <summary>Enabled retainer names per character, from the shared snapshot (no IPC).</summary>
     public Dictionary<ulong, HashSet<string>>? GetEnabledRetainers()
-        => SafeInvoke(_getEnabledRetainers);
+        => IsAvailable ? _snapshot.EnabledRetainers : null;
 
     public HashSet<string> GetEnabledRetainersForCharacter(ulong cid)
     {
@@ -426,7 +578,8 @@ public sealed class AutoRetainerService : IDisposable, IService
                     return false;
                 }
             }
-            
+
+            PatchSnapshotCharacter(cid, c => c with { Enabled = enabled });
             return true;
         }
         catch (Exception)
@@ -463,7 +616,8 @@ public sealed class AutoRetainerService : IDisposable, IService
                     return false;
                 }
             }
-            
+
+            PatchSnapshotCharacter(cid, c => c with { WorkshopEnabled = enabled });
             return true;
         }
         catch (Exception)
@@ -472,9 +626,20 @@ public sealed class AutoRetainerService : IDisposable, IService
         }
     }
 
+    /// <summary>
+    /// Shows a toggle at once by patching that character in the snapshot, then refreshes the rest.
+    /// </summary>
+    private void PatchSnapshotCharacter(ulong cid, Func<AutoRetainerCharacterData, AutoRetainerCharacterData> patch)
+    {
+        var snapshot = _snapshot;
+        var characters = snapshot.Characters.Select(c => c.CID == cid ? patch(c) : c).ToList();
+        PublishSnapshot(snapshot with { Characters = characters });
+        RequestSnapshotRefresh();
+    }
+
     public void Dispose()
     {
-        StopRetryTimer();
+        _framework.Update -= OnFrameworkUpdate;
     }
 
     /// <summary>

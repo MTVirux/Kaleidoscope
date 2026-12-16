@@ -53,9 +53,9 @@ internal sealed class DataToolGraphView
     private DateTime _lastRefreshLaunchUtc = DateTime.MinValue;
     private static readonly TimeSpan RefreshDebounce = TimeSpan.FromSeconds(2);
 
-    // AutoRetainer character->world map, snapshotted on the render thread (IPC is framework-thread-only)
-    // and read by the background rebuild via GetCharacterWorldsMap.
-    private Dictionary<ulong, string> _characterWorldsSnapshot = new();
+    // AutoRetainer character->world map from the service's shared snapshot, captured on the render
+    // thread and read by the background rebuild via GetCharacterWorldsMap.
+    private IReadOnlyDictionary<ulong, string> _characterWorldsSnapshot = new Dictionary<ulong, string>();
 
     // Retainer names cache (refreshed periodically)
     private Dictionary<ulong, string>? _cachedRetainerNames;
@@ -206,7 +206,7 @@ internal sealed class DataToolGraphView
 
     /// <summary>
     /// Captures, on the render thread, an immutable snapshot of the mutable settings collections a
-    /// rebuild enumerates, plus the AutoRetainer world map (IPC is framework-thread-only). Scalar
+    /// rebuild enumerates, plus the shared AutoRetainer world map. Scalar
     /// settings are read live in the background (atomic reads; any change re-triggers via the signature).
     /// </summary>
     private GraphRefreshInput BuildGraphRefreshInput(DataToolSettings settings)
@@ -231,17 +231,10 @@ internal sealed class DataToolGraphView
         if (settings.UseCharacterFilter && settings.SelectedCharacterIds.Count > 0)
             allowed = settings.SelectedCharacterIds.ToHashSet();
 
-        // AutoRetainer world map is framework-thread-only IPC; snapshot it for the background rebuild.
-        var characterWorlds = new Dictionary<ulong, string>();
-        if (_autoRetainerService != null && _autoRetainerService.IsAvailable)
-        {
-            foreach (var (_, world, _, cid) in _autoRetainerService.GetAllCharacterData())
-            {
-                if (!string.IsNullOrEmpty(world))
-                    characterWorlds[cid] = world;
-            }
-        }
-        _characterWorldsSnapshot = characterWorlds;
+        // AutoRetainer world map from the snapshot the service shares between all tools (no IPC).
+        _characterWorldsSnapshot = _autoRetainerService is { IsAvailable: true } ar
+            ? ar.Snapshot.CharacterWorlds
+            : AutoRetainerSnapshot.Empty.CharacterWorlds;
 
         return new GraphRefreshInput
         {
@@ -902,10 +895,9 @@ internal sealed class DataToolGraphView
 
     /// <summary>
     /// Gets a mapping of character ID to world name. Returns the snapshot captured on the render
-    /// thread in <see cref="BuildGraphRefreshInput"/>, because AutoRetainer IPC is framework-thread-only
-    /// and this runs during the background rebuild.
+    /// thread in <see cref="BuildGraphRefreshInput"/> from the shared AutoRetainer snapshot.
     /// </summary>
-    private Dictionary<ulong, string> GetCharacterWorldsMap() => _characterWorldsSnapshot;
+    private IReadOnlyDictionary<ulong, string> GetCharacterWorldsMap() => _characterWorldsSnapshot;
 
     /// <summary>
     /// Builds a mapping of character ID to location group name (World, DataCenter, or Region).

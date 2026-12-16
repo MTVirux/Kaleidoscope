@@ -147,7 +147,7 @@ internal sealed class DataToolTableView
     /// <summary>
     /// Captures, on the render thread, an immutable snapshot of everything a rebuild reads: the
     /// mutable settings collections (copied so the background never enumerates a mutating list) and
-    /// the AutoRetainer world map and registration order (IPC is framework-thread-only).
+    /// the shared AutoRetainer world map and registration order.
     /// </summary>
     private TableRefreshInput BuildTableRefreshInput(DataToolSettings settings)
     {
@@ -167,24 +167,18 @@ internal sealed class DataToolTableView
         if (settings.UseCharacterFilter && settings.SelectedCharacterIds.Count > 0)
             allowed = settings.SelectedCharacterIds.ToHashSet();
 
-        // AutoRetainer world map (CID -> world) is framework-thread-only IPC; read it here.
-        var characterWorlds = new Dictionary<ulong, string>();
-        if (_autoRetainerService != null && _autoRetainerService.IsAvailable)
-        {
-            foreach (var (_, world, _, cid) in _autoRetainerService.GetAllCharacterData())
-            {
-                if (!string.IsNullOrEmpty(world))
-                    characterWorlds[cid] = world;
-            }
-        }
+        // AutoRetainer world map (CID -> world) and registration order come from the snapshot the
+        // service shares between all tools, so a refresh never calls AutoRetainer.
+        var arSnapshot = _autoRetainerService is { IsAvailable: true } ar ? ar.Snapshot : AutoRetainerSnapshot.Empty;
+        var characterWorlds = arSnapshot.CharacterWorlds;
 
-        // AutoRetainer registration order (used only by the AutoRetainer sort) is also IPC-bound.
+        // AutoRetainer registration order (used only by the AutoRetainer sort).
         var sortOrder = _configService.Config.CharacterSortOrder;
         Dictionary<ulong, int>? arOrderLookup = null;
         if (sortOrder == CharacterSortOrder.AutoRetainer)
         {
-            var arOrder = _autoRetainerService?.GetRegisteredCharacterIds();
-            if (arOrder != null && arOrder.Count > 0)
+            var arOrder = arSnapshot.RegisteredCids;
+            if (arOrder.Count > 0)
             {
                 arOrderLookup = new Dictionary<ulong, int>(arOrder.Count);
                 for (var i = 0; i < arOrder.Count; i++)
@@ -370,7 +364,7 @@ internal sealed class DataToolTableView
         public required HashSet<ulong>? AllowedCharacters { get; init; }
         public required bool IncludeRetainers { get; init; }
         public required bool ShowRetainerBreakdown { get; init; }
-        public required Dictionary<ulong, string> CharacterWorlds { get; init; }
+        public required IReadOnlyDictionary<ulong, string> CharacterWorlds { get; init; }
         public required CharacterSortOrder SortOrder { get; init; }
         public required Dictionary<ulong, int>? ArOrderLookup { get; init; }
     }

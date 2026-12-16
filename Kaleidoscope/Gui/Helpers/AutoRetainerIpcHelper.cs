@@ -8,34 +8,16 @@ namespace Kaleidoscope.Gui.Helpers;
 public static class AutoRetainerIpcHelper
 {
     /// <summary>
-    /// Safely retrieves character world data from AutoRetainer IPC.
-    /// Returns an empty dictionary if the service is unavailable or an error occurs.
+    /// Character world data from the AutoRetainer data shared by all tools (no IPC call).
+    /// Returns an empty map if the service is unavailable.
     /// </summary>
     /// <param name="autoRetainerService">The AutoRetainer IPC service (may be null).</param>
-    /// <returns>Dictionary mapping character IDs to world names.</returns>
-    public static Dictionary<ulong, string> GetCharacterWorlds(AutoRetainerService? autoRetainerService)
+    /// <returns>Map of character IDs to world names. Shared; must not be modified.</returns>
+    public static IReadOnlyDictionary<ulong, string> GetCharacterWorlds(AutoRetainerService? autoRetainerService)
     {
-        var characterWorlds = new Dictionary<ulong, string>();
-
         if (autoRetainerService == null || !autoRetainerService.IsAvailable)
-            return characterWorlds;
+            return AutoRetainerSnapshot.Empty.CharacterWorlds;
 
-        try
-        {
-            var arData = autoRetainerService.GetAllCharacterData();
-            foreach (var (_, world, _, cid) in arData)
-            {
-                if (!string.IsNullOrEmpty(world))
-                {
-                    characterWorlds[cid] = world;
-                }
-            }
-        }
-        catch (Exception)
-        {
-            // AutoRetainer IPC not available, returning empty dictionary
-        }
-
-        return characterWorlds;
+        return autoRetainerService.Snapshot.CharacterWorlds;
     }
 }

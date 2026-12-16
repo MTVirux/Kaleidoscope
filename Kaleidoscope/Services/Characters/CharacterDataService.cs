@@ -330,30 +330,13 @@ public sealed class CharacterDataService : IDisposable, IService
         }
     }
 
-    private Dictionary<ulong, string> GetCharacterWorlds()
+    private IReadOnlyDictionary<ulong, string> GetCharacterWorlds()
     {
-        var result = new Dictionary<ulong, string>();
-
+        // From the AutoRetainer data shared by all tools; never calls AutoRetainer's IPC.
         if (_autoRetainerService == null || !_autoRetainerService.IsAvailable)
-            return result;
+            return AutoRetainerSnapshot.Empty.CharacterWorlds;
 
-        try
-        {
-            var arData = _autoRetainerService.GetAllCharacterData();
-            foreach (var (_, world, _, cid) in arData)
-            {
-                if (!string.IsNullOrEmpty(world))
-                {
-                    result[cid] = world;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Debug(LogCategory.Character, $"[CharacterDataService] Error getting AutoRetainer worlds: {ex.Message}");
-        }
-
-        return result;
+        return _autoRetainerService.Snapshot.CharacterWorlds;
     }
 
     public void Dispose()
