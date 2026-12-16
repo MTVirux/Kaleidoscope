@@ -456,6 +456,39 @@ public static class ImGuiHelpers
     public static bool DangerButton(string label, Vector2 size)
         => StyledButton(DangerButtonColor, DangerButtonHoveredColor, DangerButtonActiveColor, () => ImGui.Button(label, size));
 
+    /// <summary>
+    /// True when the click on the button just drawn should go ahead: <paramref name="clicked"/>
+    /// and Ctrl held. Pair it with <see cref="CtrlClickTooltip"/> so the button says so.
+    /// </summary>
+    public static bool IsCtrlClick(bool clicked) => clicked && ImGui.GetIO().KeyCtrl;
+
+    /// <summary>
+    /// Shows the hover tooltip for a button that needs Ctrl+Click: "Ctrl+Click to
+    /// <paramref name="action"/>." then <paramref name="details"/> on the next line. Also shows
+    /// while the button is disabled.
+    /// </summary>
+    public static void CtrlClickTooltip(string action, string? details = null)
+    {
+        if (!ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled)) return;
+        var text = $"Ctrl+Click to {action}.";
+        if (!string.IsNullOrEmpty(details))
+            text += "\n" + details;
+        ImGui.SetTooltip(text);
+    }
+
+    /// <summary>
+    /// Button for an action that deletes, wipes or switches something at once, so a stray click
+    /// must not trigger it: it acts only on Ctrl+Click, and its tooltip says so (see
+    /// <see cref="CtrlClickTooltip"/>).
+    /// </summary>
+    /// <returns>True only when clicked with Ctrl held.</returns>
+    public static bool CtrlClickButton(string label, string action, string? details = null, bool small = false)
+    {
+        var clicked = small ? ImGui.SmallButton(label) : ImGui.Button(label);
+        CtrlClickTooltip(action, details);
+        return IsCtrlClick(clicked);
+    }
+
     /// <summary>Creates a success-styled button (green).</summary>
     public static bool SuccessButton(string label)
         => StyledButton(SuccessButtonColor, SuccessButtonHoveredColor, SuccessButtonActiveColor, () => ImGui.Button(label));

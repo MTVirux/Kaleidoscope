@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Kaleidoscope.Gui.Common;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
 
 namespace Kaleidoscope.Gui.MainWindow.Tools.PriceTracking;
@@ -135,7 +136,8 @@ public sealed partial class TopInventoryValueTool
             }
 
             // Clear all button
-            if (ImGui.Button("Clear All Exclusions"))
+            if (ImGuiHelpers.CtrlClickButton("Clear All Exclusions",
+                    $"remove all {settings.ExcludedItemIds.Count} items from the exclusion list"))
             {
                 settings.ExcludedItemIds.Clear();
                 NotifyToolSettingsChanged();

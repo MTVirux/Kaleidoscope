@@ -225,7 +225,9 @@ public sealed partial class ItemTableWidget
                 }
                 
                 ImGui.Spacing();
-                if (ImGui.Button("Unmerge All Rows"))
+                if (ImGuiHelpers.CtrlClickButton("Unmerge All Rows",
+                        $"unmerge all {settings.MergedRowGroups.Count} merged row groups",
+                        "Their names and colors are lost."))
                 {
                     settings.MergedRowGroups.Clear();
                     changed = true;

@@ -734,7 +734,9 @@ public abstract class VentureStatusToolBase : ToolComponent
             }
             else
             {
-                if (ImGui.Button($"Unhide All##{EntityNamePlural}"))
+                if (ImGuiHelpers.CtrlClickButton($"Unhide All##{EntityNamePlural}",
+                        $"unhide all {HiddenEntities.Count} hidden {EntityNamePlural.ToLowerInvariant()}",
+                        "Hiding them again means right-clicking each one."))
                 {
                     HiddenEntities.Clear();
                     NotifyModelSettingChanged();

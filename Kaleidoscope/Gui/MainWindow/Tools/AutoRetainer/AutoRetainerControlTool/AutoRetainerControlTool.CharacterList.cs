@@ -177,14 +177,26 @@ public sealed partial class AutoRetainerControlTool
         
         ImGui.SameLine(0, 2);
         
-        // Login button (disabled if auto-login not available)
+        // Login button (disabled if auto-login not available). It switches character at once,
+        // so it needs Ctrl+Click.
         var canLogin = _canAutoLogin ?? false;
+        var nameWithWorld = $"{character.Name}@{character.World}";
         ImGui.BeginDisabled(!canLogin);
-        if (ImGui.SmallButton("L"))
-        {
-            _autoRetainerIpc?.Relog($"{character.Name}@{character.World}");
-        }
+        var loginClicked = ImGui.SmallButton("L");
         ImGui.EndDisabled();
+        if (canLogin)
+        {
+            ImGuiHelpers.CtrlClickTooltip($"log in to {nameWithWorld}",
+                "AutoRetainer logs out of the current character and into this one right away.");
+        }
+        else if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+        {
+            ImGui.SetTooltip($"Log in to {nameWithWorld}.\nUnavailable: AutoRetainer auto-login is not available.");
+        }
+        if (ImGuiHelpers.IsCtrlClick(loginClicked))
+        {
+            _autoRetainerIpc?.Relog(nameWithWorld);
+        }
     }
 
     private static (string? status, StatusColorKind kind) BuildRetainerStatus(AutoRetainerCharacterData character, int enabledCount, bool hasRetainers, bool hasReady)

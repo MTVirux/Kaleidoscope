@@ -1,5 +1,6 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
+using Kaleidoscope.Gui.Common;
 using Kaleidoscope.Services;
 using System.Numerics;
 using System.Text;
@@ -21,6 +22,10 @@ public sealed class SqlQueryCategory : IConfigCategory
     // SQL editor state
     private string _sqlQuery = "SELECT * FROM sqlite_master WHERE type='table' ORDER BY name;";
     private int _maxRows = 1000;
+
+    // RawSqlClassifier.MayChangeData for _classifiedQuery, recomputed only when the text changes
+    private string? _classifiedQuery;
+    private bool _queryMayChangeData;
 
     // Query result state
     private KaleidoscopeDbService.RawQueryResult? _lastResult;
@@ -219,7 +224,16 @@ public sealed class SqlQueryCategory : IConfigCategory
 
         ImGui.SameLine();
 
-        if (ImGui.Button("Execute (F5)") || (ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && ImGui.IsKeyPressed(ImGuiKey.F5)))
+        // Queries that may delete or change data run only on Ctrl+Click; F5 runs read-only queries only.
+        var mayChangeData = QueryMayChangeData();
+        var executeClicked = ImGui.Button(mayChangeData ? "Execute (Ctrl+Click)###execute" : "Execute (F5)###execute");
+        if (mayChangeData)
+        {
+            ImGuiHelpers.CtrlClickTooltip("run this query",
+                "It may delete or change data, which cannot be undone.\nF5 only runs queries that just read.");
+        }
+        var f5Pressed = ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows) && ImGui.IsKeyPressed(ImGuiKey.F5);
+        if (mayChangeData ? ImGuiHelpers.IsCtrlClick(executeClicked) : (executeClicked || f5Pressed))
         {
             ExecuteQuery();
         }
@@ -241,6 +255,16 @@ public sealed class SqlQueryCategory : IConfigCategory
         // Show database path
         ImGui.SameLine();
         ImGui.TextColored(NullColor, $"DB: {DbService.DbPath ?? "N/A"}");
+    }
+
+    private bool QueryMayChangeData()
+    {
+        if (_classifiedQuery != _sqlQuery)
+        {
+            _classifiedQuery = _sqlQuery;
+            _queryMayChangeData = RawSqlClassifier.MayChangeData(_sqlQuery);
+        }
+        return _queryMayChangeData;
     }
 
     private void ExecuteQuery()

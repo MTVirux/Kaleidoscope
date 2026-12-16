@@ -1,6 +1,7 @@
 using Dalamud.Bindings.ImGui;
 using Dalamud.Interface;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
+using Kaleidoscope.Gui.Common;
 using Kaleidoscope.Services;
 using System.Numerics;
 using System.Diagnostics;
@@ -205,20 +206,12 @@ public sealed class LoggingCategory : IConfigCategory
             
             ImGui.SameLine();
             
-            if (ImGui.Button("Clear Log Files"))
+            var clearLogsAction = config.FileLoggingSplitByCategory || config.FileLoggingSplitByCharacter
+                ? "delete all log files (main, category, and character logs) and start fresh"
+                : "delete the current log file and start fresh";
+            if (ImGuiHelpers.CtrlClickButton("Clear Log Files", clearLogsAction, "This cannot be undone."))
             {
                 ClearAllLogFiles(config);
-            }
-            if (ImGui.IsItemHovered())
-            {
-                if (config.FileLoggingSplitByCategory || config.FileLoggingSplitByCharacter)
-                {
-                    ImGui.SetTooltip("Delete all log files (main, category, and character logs) and start fresh.");
-                }
-                else
-                {
-                    ImGui.SetTooltip("Delete the current log file and start fresh.");
-                }
             }
             
             ImGui.Spacing();

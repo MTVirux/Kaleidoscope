@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Kaleidoscope.Gui.Common;
 using Kaleidoscope.Gui.MainWindow;
 using Kaleidoscope.Services;
 using Kaleidoscope.Gui.Widgets.Common;
@@ -49,17 +50,15 @@ public sealed class CustomizationCategory : IConfigCategory
         ImGui.Separator();
         ImGui.Spacing();
 
-        if (ImGui.Button("Reset All to Defaults"))
+        if (ImGuiHelpers.CtrlClickButton("Reset All to Defaults",
+                "reset all customization colors and graph styles to their default values",
+                "Your current colors and styles are lost."))
         {
             config.MainWindowBackgroundColor = DefaultBackgroundColor;
             config.FullscreenBackgroundColor = DefaultBackgroundColor;
             config.UIColors.ResetToDefaults();
             config.GraphStyle = new GraphStyleConfig();
             saveConfig();
-        }
-        if (ImGui.IsItemHovered())
-        {
-            ImGui.SetTooltip("Reset all customization colors and graph styles to their default values.");
         }
     }
 

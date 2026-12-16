@@ -273,13 +273,11 @@ public sealed class ItemsCategory : IConfigCategory
                 
                 ImGui.TableNextColumn();
                 
-                if (ImGui.SmallButton("Clear##clr"))
+                if (ImGuiHelpers.CtrlClickButton("Clear##clr",
+                        "delete all historical data for this item",
+                        "This cannot be undone.", small: true))
                 {
                     itemToDeleteHistory = info.ItemId;
-                }
-                if (ImGui.IsItemHovered())
-                {
-                    ImGui.SetTooltip("Delete all historical data for this item.\nThis cannot be undone.");
                 }
                 
                 ImGui.SameLine();
