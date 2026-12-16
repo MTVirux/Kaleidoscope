@@ -504,9 +504,19 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
                 result => _lastBackupResult = result,
                 ex => { _lastBackupResult = (false, null, 0); LogService.Error(LogCategory.Database, $"Backup exception: {ex.Message}", ex); });
         }
-        ImGuiHelpers.HelpMarker("Creates a timestamped copy of the database file.\nPerforms a WAL checkpoint first to ensure data consistency.", sameLine: true, wrapMultiplier: 25f);
+        ImGuiHelpers.HelpMarker(
+            "Creates a consistent copy of the database in the backups folder using SQLite's online backup, " +
+            "then verifies it (integrity check and row counts) before keeping it. The plugin keeps running meanwhile.\n\n" +
+            "Automatic backups are taken daily and right before any cleanup or repair that rewrites data. " +
+            "The newest backup of each of the last 7 days and of the 4 weeks before that are kept; manual backups are never deleted.",
+            sameLine: true, wrapMultiplier: 25f);
 
         if (backupDisabled) ImGui.EndDisabled();
+
+        var newestBackup = dbService.NewestBackup;
+        ImGui.TextDisabled(newestBackup == null
+            ? "No verified backup yet."
+            : $"Newest verified backup: {newestBackup.TakenUtc.ToLocalTime():g} ({newestBackup.Kind}, {FormatUtils.FormatByteSize(newestBackup.SizeBytes)})");
 
         if (_lastBackupResult.HasValue)
         {

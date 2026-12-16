@@ -103,34 +103,15 @@ public sealed partial class KaleidoscopeDbService
     }
 
     /// <summary>
-    /// Creates a backup copy of the database file. Closes the read connection and performs
-    /// a WAL checkpoint first to ensure the backup contains all committed data.
+    /// Creates a manual backup: a consistent copy made with SQLite's online backup API and verified
+    /// (quick_check plus per-table row counts) before it is kept. Manual backups are never rotated.
     /// </summary>
-    /// <param name="backupPath">Destination path. If null, appends a timestamp to the DB filename.</param>
+    /// <param name="backupPath">Destination path. If null, a timestamped file in <see cref="BackupDirectory"/>.</param>
     /// <returns>A tuple of (success, backupPath, sizeBytes).</returns>
     public (bool Success, string? Path, long SizeBytes) BackupDatabase(string? backupPath = null)
     {
-        if (string.IsNullOrEmpty(_dbPath) || !File.Exists(_dbPath))
-            return (false, null, 0);
-
-        try
-        {
-            backupPath ??= $"{_dbPath}.{DateTime.Now:yyyyMMdd_HHmmss}.bak";
-
-            // Checkpoint WAL so the backup is a single self-contained file
-            Checkpoint();
-
-            File.Copy(_dbPath, backupPath, overwrite: false);
-
-            var size = new FileInfo(backupPath).Length;
-            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Database backed up to {backupPath} ({size:N0} bytes)");
-            return (true, backupPath, size);
-        }
-        catch (Exception ex)
-        {
-            LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Backup failed: {ex.Message}", ex);
-            return (false, backupPath, 0);
-        }
+        var result = CreateBackup(BackupCatalog.KindManual, default, backupPath);
+        return (result.Success, result.Path, result.SizeBytes);
     }
 
     /// <summary>
@@ -150,6 +131,10 @@ public sealed partial class KaleidoscopeDbService
 
         var corruptBackupPath = $"{_dbPath}.{DateTime.Now:yyyyMMdd_HHmmss}.corrupt.bak";
         var recoveredPath = _dbPath + ".recovery";
+
+        // A running backup holds the file open; moving it underneath would fail (or worse, on some systems succeed).
+        if (!_backupGate.Wait(TimeSpan.FromMinutes(10)))
+            return (false, "A backup is still running; try the repair again once it finishes");
 
         try
         {
@@ -200,6 +185,10 @@ public sealed partial class KaleidoscopeDbService
             }
 
             return (false, $"Repair failed: {ex.Message}");
+        }
+        finally
+        {
+            _backupGate.Release();
         }
     }
 
