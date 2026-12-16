@@ -4,6 +4,7 @@ using Kaleidoscope.Services;
 using Kaleidoscope.Services.Characters;
 using Kaleidoscope.Services.Inventory;
 using Kaleidoscope.Services.Universalis;
+using Kaleidoscope.Services.Resources;
 
 namespace Kaleidoscope.Gui.MainWindow.Tools.Data;
 
@@ -11,30 +12,50 @@ namespace Kaleidoscope.Gui.MainWindow.Tools.Data;
 /// Owns the table view's cached data and rendering. Constructed by and delegated to from
 /// <see cref="DataTool"/>, which retains the shared settings, data-source plumbing, and view-mode switch.
 /// </summary>
-internal sealed class DataToolTableView
+internal sealed class DataToolTableView : IDisposable
 {
     private readonly CurrencyTrackerService _currencyTrackerService;
     private readonly ConfigurationService _configService;
     private readonly InventoryCacheService? _inventoryCacheService;
     private readonly AutoRetainerService? _autoRetainerService;
     private readonly PriceTrackingService? _priceTrackingService;
+    private readonly ResourceObservationService? _observations;
     private readonly ItemTableWidget _tableWidget;
-    private readonly Func<(long timeSeries, long character, long resources)> _getCacheVersions;
     private readonly Action<string> _logDebug;
 
     // Completed table data, published by the background rebuild and consumed by the render thread.
     // Reference assignment/read is atomic; the draw path reads it into a local each frame.
     private volatile PreparedItemTableData? _cachedTableData;
-    private (long timeSeries, long character, long resources) _lastCacheVersions;
 
     // Refresh triggers/state. _pendingRefresh is a settings/manual trigger that bypasses the version
-    // debounce; version-driven refreshes are rate-limited to RefreshDebounce. Only one background
+    // debounce; change-driven refreshes are rate-limited to RefreshDebounce. Only one background
     // rebuild runs at a time; a trigger arriving mid-flight is remembered and run once afterwards.
     private volatile bool _pendingRefresh = true;
     private volatile bool _refreshInFlight;
     private bool _pendingVersionRefresh;
     private DateTime _lastRefreshLaunchUtc = DateTime.MinValue;
     private static readonly TimeSpan RefreshDebounce = TimeSpan.FromSeconds(2);
+
+    // Change detection. Only changes to what the table shows trigger a rebuild: a resource change for
+    // one of its items or currencies, character names, AutoRetainer worlds/order, or the name format
+    // and sort settings. After a relevant change the table follows database flushes for a short
+    // window, so rows written in later flush batches are picked up too.
+    private const long RelevantChangeWindowMs = 10_000;
+    private const long InventorySettleMs = 3_000;
+    private volatile RelevanceFilter? _relevance;
+    private long _lastRelevantChangeTicks;
+    private long _lastInventoryChangeTicks;
+    private long _dbVersionAtLastLaunch = -1;
+    private (long Character, long Layout, CharacterNameFormat NameFormat, CharacterSortOrder SortOrder) _lastTriggerState;
+
+    // Inventory snapshot reused between rebuilds while none of the table's items changed. Touched
+    // only by the background rebuild (one runs at a time); _knownRetainerIds is read by the
+    // observation handler to notice retainers the snapshot has not seen yet.
+    private List<Kaleidoscope.Models.Inventory.InventoryCacheEntry>? _inventorySnapshot;
+    private HashSet<uint>? _inventorySnapshotItems;
+    private long _inventorySnapshotTicks;
+    private bool _inventorySnapshotSettled;
+    private volatile HashSet<ulong>? _knownRetainerIds;
 
     private TimeSeriesCacheService CacheService => _currencyTrackerService.CacheService;
     private CharacterDataCacheService CharacterDataCache => _currencyTrackerService.CharacterDataCache;
@@ -45,8 +66,8 @@ internal sealed class DataToolTableView
         InventoryCacheService? inventoryCacheService,
         AutoRetainerService? autoRetainerService,
         PriceTrackingService? priceTrackingService,
+        ResourceObservationService? observations,
         ItemTableWidget tableWidget,
-        Func<(long timeSeries, long character, long resources)> getCacheVersions,
         Action<string> logDebug)
     {
         _currencyTrackerService = currencyTrackerService;
@@ -54,9 +75,19 @@ internal sealed class DataToolTableView
         _inventoryCacheService = inventoryCacheService;
         _autoRetainerService = autoRetainerService;
         _priceTrackingService = priceTrackingService;
+        _observations = observations;
         _tableWidget = tableWidget;
-        _getCacheVersions = getCacheVersions;
         _logDebug = logDebug;
+
+        if (_observations != null)
+            _observations.ObservationCommitted += OnObservationCommitted;
+    }
+
+    public void Dispose()
+    {
+        if (_observations != null)
+            _observations.ObservationCommitted -= OnObservationCommitted;
+        _inventorySnapshot = null;
     }
 
     /// <summary>The most recently prepared table data (read by the settings panel for merge/hide options).</summary>
@@ -66,18 +97,113 @@ internal sealed class DataToolTableView
     public void RequestRefresh() => _pendingRefresh = true;
 
     /// <summary>
-    /// Detects whether any upstream cache version advanced since this view last checked, comparing
-    /// against a per-view snapshot so detection does not depend on the sibling view's draw cadence.
+    /// Item IDs the table reads, so the observation handler can ignore every other change.
     /// </summary>
-    private bool HasCacheVersionChanged()
+    private sealed class RelevanceFilter
     {
-        var current = _getCacheVersions();
-        if (current != _lastCacheVersions)
+        /// <summary>Items read from the inventory snapshot (item columns, crystal and venture columns).</summary>
+        public required HashSet<uint> InventoryItemIds { get; init; }
+
+        /// <summary>Every resource item the table reads, including currencies.</summary>
+        public required HashSet<uint> AllItemIds { get; init; }
+
+        /// <summary>True when a currency column could not be mapped to items; any change is then relevant.</summary>
+        public required bool AnyChange { get; init; }
+    }
+
+    private static RelevanceFilter BuildRelevanceFilter(IReadOnlyList<ItemColumnConfig> columns)
+    {
+        var inventoryItems = new HashSet<uint>();
+        var allItems = new HashSet<uint>();
+        var anyChange = false;
+
+        foreach (var column in columns)
         {
-            _lastCacheVersions = current;
-            return true;
+            if (!column.IsCurrency)
+            {
+                inventoryItems.Add(column.Id);
+                allItems.Add(column.Id);
+                continue;
+            }
+
+            var type = (TrackedDataType)column.Id;
+            if (CrystalColumnAggregator.TryGetItemIds(type, out var crystalIds))
+            {
+                inventoryItems.UnionWith(crystalIds);
+                allItems.UnionWith(crystalIds);
+            }
+            else if (Kaleidoscope.Services.Resources.ResourceCatalog.TryGetMappingForTrackedDataType(type, out var mapping))
+            {
+                allItems.Add(mapping.ItemId);
+            }
+            else if (Kaleidoscope.Services.Resources.ResourceCatalog.TryGetHistoryCoordinates(type.ToString(), out var itemId, out _, out _))
+            {
+                allItems.Add(itemId);
+            }
+            else
+            {
+                anyChange = true;
+            }
         }
-        return false;
+
+        return new RelevanceFilter { InventoryItemIds = inventoryItems, AllItemIds = allItems, AnyChange = anyChange };
+    }
+
+    /// <summary>
+    /// Runs on whichever thread records an observation; only stamps the time of relevant changes.
+    /// </summary>
+    private void OnObservationCommitted(Kaleidoscope.Models.Resources.ResourceKey key)
+    {
+        var filter = _relevance;
+        if (filter == null)
+            return;
+
+        var now = Environment.TickCount64;
+        var inventoryChange = filter.InventoryItemIds.Contains(key.ItemId)
+            || (filter.InventoryItemIds.Count > 0
+                && key.OwnerKind == Kaleidoscope.Models.Resources.OwnerKind.Retainer
+                && _knownRetainerIds is { } known
+                && !known.Contains(key.OwnerId));
+
+        if (inventoryChange)
+        {
+            Volatile.Write(ref _lastInventoryChangeTicks, now);
+            Volatile.Write(ref _lastRelevantChangeTicks, now);
+        }
+        else if (filter.AnyChange || filter.AllItemIds.Contains(key.ItemId))
+        {
+            Volatile.Write(ref _lastRelevantChangeTicks, now);
+        }
+    }
+
+    /// <summary>
+    /// Detects, on the render thread, changes that affect the table's contents.
+    /// </summary>
+    private bool HasRelevantChange()
+    {
+        var config = _configService.Config;
+        var state = (CharacterDataCache.Version,
+            _autoRetainerService?.CharacterLayoutVersion ?? 0,
+            config.CharacterNameFormat,
+            config.CharacterSortOrder);
+        var changed = false;
+        if (state != _lastTriggerState)
+        {
+            _lastTriggerState = state;
+            changed = true;
+        }
+
+        // Rows reach the database about a second after the change is observed, so follow database
+        // flushes for a while after each relevant change instead of reacting to the change itself.
+        var lastRelevant = Volatile.Read(ref _lastRelevantChangeTicks);
+        if (lastRelevant != 0
+            && Environment.TickCount64 - lastRelevant <= RelevantChangeWindowMs
+            && (_observations?.DbVersion ?? 0) != _dbVersionAtLastLaunch)
+        {
+            changed = true;
+        }
+
+        return changed;
     }
 
     public void Draw(DataToolSettings settings)
@@ -104,7 +230,7 @@ internal sealed class DataToolTableView
     /// </summary>
     private void MaybeStartRefresh(DataToolSettings settings)
     {
-        if (HasCacheVersionChanged())
+        if (HasRelevantChange())
             _pendingVersionRefresh = true;
 
         if (_refreshInFlight)
@@ -116,10 +242,12 @@ internal sealed class DataToolTableView
             return;
 
         var input = BuildTableRefreshInput(settings);
+        _relevance = BuildRelevanceFilter(input.Columns);
 
         _pendingRefresh = false;
         _pendingVersionRefresh = false;
         _lastRefreshLaunchUtc = DateTime.UtcNow;
+        _dbVersionAtLastLaunch = _observations?.DbVersion ?? 0;
         _refreshInFlight = true;
 
         _ = Task.Run(() =>
@@ -284,7 +412,7 @@ internal sealed class DataToolTableView
         {
             using (ProfilerService.BeginStaticChildScope("GetAllInventories"))
             {
-                allInventories = _inventoryCacheService.GetAllInventories();
+                allInventories = GetInventorySnapshot(_inventoryCacheService, BuildRelevanceFilter(columns).InventoryItemIds);
             }
         }
 
@@ -367,6 +495,44 @@ internal sealed class DataToolTableView
         public required IReadOnlyDictionary<ulong, string> CharacterWorlds { get; init; }
         public required CharacterSortOrder SortOrder { get; init; }
         public required Dictionary<ulong, int>? ArOrderLookup { get; init; }
+    }
+
+    /// <summary>
+    /// Returns the inventories for a rebuild, reading them from the database only when one of the
+    /// needed items changed (or a new retainer appeared) since the last read, the needed items grew,
+    /// or the last read came too soon after a change to be sure it was flushed. Background thread.
+    /// </summary>
+    private List<Kaleidoscope.Models.Inventory.InventoryCacheEntry> GetInventorySnapshot(
+        InventoryCacheService inventoryCacheService,
+        HashSet<uint> neededItems)
+    {
+        var lastChange = Volatile.Read(ref _lastInventoryChangeTicks);
+        if (_inventorySnapshot != null
+            && _inventorySnapshotSettled
+            && lastChange < _inventorySnapshotTicks
+            && _inventorySnapshotItems != null
+            && neededItems.IsSubsetOf(_inventorySnapshotItems))
+        {
+            return _inventorySnapshot;
+        }
+
+        var fetchTicks = Environment.TickCount64;
+        var inventories = inventoryCacheService.GetAllInventories();
+
+        _inventorySnapshot = inventories;
+        _inventorySnapshotItems = neededItems;
+        _inventorySnapshotTicks = fetchTicks;
+        _inventorySnapshotSettled = lastChange == 0 || fetchTicks - lastChange >= InventorySettleMs;
+
+        var retainers = new HashSet<ulong>();
+        foreach (var entry in inventories)
+        {
+            if (entry.RetainerId != 0)
+                retainers.Add(entry.RetainerId);
+        }
+        _knownRetainerIds = retainers;
+
+        return inventories;
     }
 
     private void PopulateCurrencyData(

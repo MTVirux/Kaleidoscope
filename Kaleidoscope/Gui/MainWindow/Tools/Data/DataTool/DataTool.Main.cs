@@ -228,8 +228,8 @@ public sealed partial class DataTool : ToolComponent
             inventoryCacheService,
             autoRetainerService,
             priceTrackingService,
+            resourceObservationService,
             _tableWidget,
-            GetCacheVersions,
             LogDebug);
 
         _graphView = new DataToolGraphView(
@@ -580,6 +580,7 @@ public sealed partial class DataTool : ToolComponent
     public override void Dispose()
     {
         _graphWidget.OnAutoScrollSettingsChanged -= OnAutoScrollSettingsChanged;
+        _tableView.Dispose();
         _characterCombo?.Dispose();
         base.Dispose();
     }

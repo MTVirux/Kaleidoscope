@@ -69,43 +69,8 @@ public sealed partial class ItemTableWidget
     {
         if (!settings.Sortable)
             return rows.ToList(); // Preserve order from caller (already sorted by config)
-        
-        // Check for sort specs - update settings when user clicks a column header
-        var sortSpecs = ImGui.TableGetSortSpecs();
-        if (sortSpecs.SpecsDirty)
-        {
-            if (sortSpecs.SpecsCount > 0)
-            {
-                // Read all sort specs for multi-column sorting
-                var newSortColumns = new List<SortColumnEntry>();
-                for (int i = 0; i < sortSpecs.SpecsCount; i++)
-                {
-                    var spec = sortSpecs.Specs[i];
-                    newSortColumns.Add(new SortColumnEntry
-                    {
-                        ColumnIndex = spec.ColumnIndex,
-                        Ascending = spec.SortDirection == ImGuiSortDirection.Ascending
-                    });
-                }
-                settings.SortColumns = newSortColumns;
 
-                // Keep legacy fields in sync with primary sort
-                if (newSortColumns.Count > 0)
-                {
-                    settings.SortColumnIndex = newSortColumns[0].ColumnIndex;
-                    settings.SortAscending = newSortColumns[0].Ascending;
-                }
-                _onSettingsChanged?.Invoke();
-            }
-            else
-            {
-                // User cleared all sort columns (SortTristate)
-                settings.SortColumns = new List<SortColumnEntry>();
-                _onSettingsChanged?.Invoke();
-            }
-            sortSpecs.SpecsDirty = false;
-        }
-        
+        // Sort specs from the table header are stored in settings by SyncSortSpecs each frame.
         // Build sort columns list (prefer SortColumns, fall back to legacy fields)
         var sortColumns = settings.SortColumns.Count > 0
             ? settings.SortColumns

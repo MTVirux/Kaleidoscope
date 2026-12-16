@@ -92,13 +92,7 @@ public sealed partial class ItemTableWidget
         var charColumnWidth = settings.CharacterColumnWidth;
         if (settings.UseFullNameWidth && rows.Count > 0)
         {
-            var maxNameWidth = 0f;
-            foreach (var row in rows)
-            {
-                var nameWidth = ImGui.CalcTextSize(row.Name).X;
-                if (nameWidth > maxNameWidth)
-                    maxNameWidth = nameWidth;
-            }
+            var maxNameWidth = GetMaxNameWidth(rows);
             // Add padding for cell margins, borders, and extra safety margin
             maxNameWidth += ImGui.GetStyle().CellPadding.X;
             // Use the larger of calculated width or configured minimum
@@ -269,213 +263,58 @@ public sealed partial class ItemTableWidget
                 ImGui.PopStyleColor();
             }
             
-            // Handle sorting
-            var sortedRows = GetSortedRows(rows, columns, displayColumns, hideCharColumn, settings);
+            // Store a header-click sort in settings; the rows below are re-sorted only if it changed.
+            SyncSortSpecs(settings);
             var numberFormat = settings.NumberFormat;
-            
-            // Filter out hidden characters (show them dimmed when CTRL is held)
-            var revealedHiddenCids = new HashSet<ulong>();
-            List<ItemTableCharacterRow> visibleRows;
-            if (isCtrlHeld && settings.HiddenCharacters.Count > 0)
-            {
-                visibleRows = sortedRows.ToList();
-                foreach (var cid in settings.HiddenCharacters)
-                    revealedHiddenCids.Add(cid);
-            }
-            else
-            {
-                visibleRows = sortedRows.Where(r => !settings.HiddenCharacters.Contains(r.CharacterId)).ToList();
-            }
-            
-            // Apply grouping if not in Character mode
-            var groupedRows = ApplyGrouping(visibleRows, columns, settings.GroupingMode);
-            
-            // Build display rows (handles merged rows)
-            var finalDisplayRows = BuildDisplayRows(groupedRows, settings, columns);
-            
-            // Filter out rows where all column values are zero if HideZeroRows is enabled
-            if (settings.HideZeroRows)
-            {
-                finalDisplayRows = finalDisplayRows
-                    .Where(r => r.ItemCounts.Values.Any(v => v != 0))
-                    .ToList();
-            }
-            
+
+            // Sorted, filtered, grouped and merged rows, rebuilt only when the data or a setting
+            // affecting them changes (hidden characters show dimmed while CTRL is held).
+            var revealHidden = isCtrlHeld && settings.HiddenCharacters.Count > 0;
+            var pipeline = GetRowPipeline(data, columns, displayColumns, hideCharColumn, settings, revealHidden);
+            var finalDisplayRows = pipeline.DisplayRows;
+            var revealedHiddenCids = pipeline.RevealedHiddenCids;
+
             _cachedDisplayRows = finalDisplayRows; // Cache for merge operations
-            
+
             // Track row order for range selection
-            _currentRowOrder = finalDisplayRows
-                .Where(r => !r.IsMerged)
-                .SelectMany(r => r.SourceCharacterIds)
-                .ToList();
-            
+            _currentRowOrder = pipeline.RowOrder;
+
             // Determine if we should show character context menu (only in Character mode)
             var showCharContextMenu = settings.GroupingMode == TableGroupingMode.Character;
-            
-            // Draw data rows
-            int rowIndex = 0;
-            for (int dispRowIdx = 0; dispRowIdx < finalDisplayRows.Count; dispRowIdx++)
+
+            // Draw only the lines in view; each display row and each expanded retainer line is one
+            // entry of the same height.
+            var entries = BuildDrawEntries(finalDisplayRows, settings);
+            unsafe
             {
-                var dispRow = finalDisplayRows[dispRowIdx];
-                ImGui.TableNextRow();
-                
-                // Check if this display row is selected
-                var isRowSelected = _selectedDisplayRowIndices.Contains(dispRowIdx);
-                
-                // Apply row background color based on even/odd or selection
-                var isEven = rowIndex % 2 == 0;
-                if (isRowSelected)
+                var clipper = ImGui.ImGuiListClipper();
+                clipper.Begin(entries.Count, -1f);
+                while (clipper.Step())
                 {
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(UiColors.SelectionHighlight));
-                }
-                else if (isEven && settings.EvenRowColor.HasValue)
-                {
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(settings.EvenRowColor.Value));
-                }
-                else if (!isEven && settings.OddRowColor.HasValue)
-                {
-                    ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(settings.OddRowColor.Value));
-                }
-                rowIndex++;
-                
-                // Character name with selection and context menu (only if not hidden)
-                if (!hideCharColumn)
-                {
-                    ImGui.TableNextColumn();
-                    var primaryCid = dispRow.SourceCharacterIds.FirstOrDefault();
-                    var isRevealedHidden = revealedHiddenCids.Contains(primaryCid);
-                    if (isRevealedHidden)
-                        ImGui.PushStyleVar(ImGuiStyleVar.Alpha, ImGui.GetStyle().Alpha * 0.4f);
-                    ImGui.PushID((int)primaryCid);
-                    
-                    // Handle row selection with SHIFT+click/drag on character column
-                    if (isShiftHeld && !isPopupOpen)
+                    for (var entryIdx = clipper.DisplayStart; entryIdx < clipper.DisplayEnd; entryIdx++)
                     {
-                        isRowSelected = TableCore.HandleShiftSelection(dispRowIdx, _selectedDisplayRowIndices, ref _isSelectingRows, ref _selectionStartDisplayRow);
-                    }
-                    
-                    // Determine text color - use preferred character colors if enabled
-                    Vector4? nameColor = GetEffectiveCharacterColor(primaryCid, settings, dispRow.Color ?? settings.CharacterColumnColor);
-                    if (isRowSelected)
-                    {
-                        var baseColor = nameColor ?? _config.DefaultTextColor;
-                        nameColor = ColorUtils.Invert(baseColor);
-                    }
-                    
-                    // Check if this row has retainer breakdown data and if we should show it
-                    var hasRetainerBreakdown = settings.ShowRetainerBreakdown && dispRow.HasRetainerData && !dispRow.IsMerged;
-                    
-                    if (hasRetainerBreakdown)
-                    {
-                        // Draw expandable tree node for characters with retainers
-                        // Use character ID for Character mode, row name for grouped modes
-                        var isCharacterMode = settings.GroupingMode == TableGroupingMode.Character;
-                        var isExpanded = isCharacterMode 
-                            ? _expandedCharacterIds.Contains(primaryCid)
-                            : _expandedGroupNames.Contains(dispRow.Name);
-                        
-                        // Apply color if set
-                        if (nameColor.HasValue)
-                            ImGui.PushStyleColor(ImGuiCol.Text, nameColor.Value);
-                        
-                        // Use a simple arrow + text approach for better table compatibility
-                        var arrowText = isExpanded ? "▼ " : "▶ ";
-                        var clicked = ImGui.Selectable($"{arrowText}{dispRow.Name}", false, ImGuiSelectableFlags.SpanAllColumns);
-                        
-                        if (nameColor.HasValue)
-                            ImGui.PopStyleColor();
-                        
-                        if (clicked)
+                        if (entryIdx < 0 || entryIdx >= entries.Count)
+                            continue;
+
+                        var entry = entries[entryIdx];
+                        var entryRow = finalDisplayRows[entry.DisplayRowIndex];
+                        if (entry.RetainerIndex >= 0)
                         {
-                            if (isCharacterMode)
-                            {
-                                if (isExpanded)
-                                    _expandedCharacterIds.Remove(primaryCid);
-                                else
-                                    _expandedCharacterIds.Add(primaryCid);
-                            }
-                            else
-                            {
-                                if (isExpanded)
-                                    _expandedGroupNames.Remove(dispRow.Name);
-                                else
-                                    _expandedGroupNames.Add(dispRow.Name);
-                            }
+                            DrawRetainerSubRow(entryRow, entry.RetainerIndex, entry.RetainerCount, displayColumns, columns, settings, hideCharColumn, numberFormat);
+                            continue;
                         }
+
+                        DrawDisplayRow(entryRow, entry.DisplayRowIndex, entryIdx, displayColumns, columns, settings,
+                            hideCharColumn, numberFormat, revealedHiddenCids, showCharContextMenu, isShiftHeld, isPopupOpen);
                     }
-                    else
-                    {
-                        DrawAlignedCellText(
-                            dispRow.Name, 
-                            nameColor, 
-                            settings.CharacterColumnHorizontalAlignment, 
-                            settings.CharacterColumnVerticalAlignment);
-                    }
-                    
-                    // Right-click context menu on character name (only in Character mode for non-merged rows)
-                    if (isRevealedHidden)
-                        ImGui.PopStyleVar();
-                    DrawCharacterContextMenu(dispRow, primaryCid, isRevealedHidden, showCharContextMenu, settings);
-                    
-                    ImGui.PopID();
                 }
-                
-                // Data columns (using display columns which include merged columns)
-                // Check if this row is expanded to show retainer breakdown - if so, show player inventory only in main row
-                var isExpandedForBreakdown = settings.ShowRetainerBreakdown && !dispRow.IsMerged && dispRow.HasRetainerData 
-                    && (settings.GroupingMode == TableGroupingMode.Character 
-                        ? _expandedCharacterIds.Contains(dispRow.SourceCharacterIds.FirstOrDefault())
-                        : _expandedGroupNames.Contains(dispRow.Name));
-                
-                for (int dispIdx = 0; dispIdx < displayColumns.Count; dispIdx++)
-                {
-                    ImGui.TableNextColumn();
-                    var displayCol = displayColumns[dispIdx];
-                    
-                    // When expanded with retainer breakdown, show player inventory in main row
-                    // Otherwise show the combined total
-                    var value = (isExpandedForBreakdown && dispRow.PlayerItemCounts != null)
-                        ? GetDisplayValueFromCounts(displayCol, dispRow.PlayerItemCounts, columns)
-                        : GetDisplayValue(displayCol, dispRow, columns);
-                    
-                    // Handle column selection with SHIFT+click/drag
-                    var isColumnSelected = _selectedDisplayColumnIndices.Contains(dispIdx);
-                    if (isShiftHeld && !isPopupOpen)
-                    {
-                        isColumnSelected = TableCore.HandleShiftSelection(dispIdx, _selectedDisplayColumnIndices, ref _isSelectingColumns, ref _selectionStartDisplayColumn);
-                    }
-                    
-                    // Apply inverted background color for selected columns
-                    if (isColumnSelected)
-                    {
-                        ImGui.TableSetBgColor(ImGuiTableBgTarget.CellBg, ImGui.GetColorU32(UiColors.SelectionHighlight));
-                    }
-                    
-                    // Determine text color - use preferred item colors if enabled, then invert if selected
-                    var sourceColIdx = displayCol.SourceColumnIndices.FirstOrDefault(-1);
-                    var sourceCol = sourceColIdx >= 0 && sourceColIdx < columns.Count ? columns[sourceColIdx] : null;
-                    Vector4? textColor = GetEffectiveColumnColor(sourceCol, displayCol, settings, columns);
-                    if (isColumnSelected)
-                    {
-                        // Invert the color for selected columns
-                        var baseColor = textColor ?? _config.DefaultTextColor;
-                        textColor = ColorUtils.Invert(baseColor);
-                    }
-                    
-                    DrawAlignedCellText(
-                        FormatNumber(value, numberFormat), 
-                        textColor, 
-                        settings.HorizontalAlignment, 
-                        settings.VerticalAlignment);
-                }
-                
-                // Draw retainer sub-rows if this character is expanded
-                DrawRetainerSubRows(dispRow, displayColumns, columns, settings, hideCharColumn, numberFormat, ref rowIndex);
+                clipper.End();
+                clipper.Destroy();
             }
-            
+
             // Total row
-            DrawTotalRow(finalDisplayRows, displayColumns, columns, settings, hideCharColumn, numberFormat);
-            
+            DrawTotalRow(finalDisplayRows, pipeline.Totals, displayColumns, columns, settings, hideCharColumn, numberFormat);
+
             // Capture column widths
             CaptureDisplayColumnWidths(displayColumns, columns, settings, hideCharColumn);
         }
@@ -483,6 +322,177 @@ public sealed partial class ItemTableWidget
         {
             ImGui.EndTable();
         }
+    }
+
+    /// <summary>
+    /// Draws one display row (character, group or merged row) and its cells.
+    /// </summary>
+    /// <param name="rowIndex">Line index in the table body, for even/odd row colors.</param>
+    private void DrawDisplayRow(
+        DisplayRow dispRow,
+        int dispRowIdx,
+        int rowIndex,
+        List<DisplayColumn> displayColumns,
+        IReadOnlyList<ItemColumnConfig> columns,
+        IItemTableWidgetSettings settings,
+        bool hideCharColumn,
+        NumberFormatConfig numberFormat,
+        HashSet<ulong> revealedHiddenCids,
+        bool showCharContextMenu,
+        bool isShiftHeld,
+        bool isPopupOpen)
+    {
+        ImGui.TableNextRow();
+
+        // Check if this display row is selected
+        var isRowSelected = _selectedDisplayRowIndices.Contains(dispRowIdx);
+        
+        // Apply row background color based on even/odd or selection
+        var isEven = rowIndex % 2 == 0;
+        if (isRowSelected)
+        {
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(UiColors.SelectionHighlight));
+        }
+        else if (isEven && settings.EvenRowColor.HasValue)
+        {
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(settings.EvenRowColor.Value));
+        }
+        else if (!isEven && settings.OddRowColor.HasValue)
+        {
+            ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(settings.OddRowColor.Value));
+        }
+
+        // Character name with selection and context menu (only if not hidden)
+        if (!hideCharColumn)
+        {
+            ImGui.TableNextColumn();
+            var primaryCid = dispRow.SourceCharacterIds.FirstOrDefault();
+            var isRevealedHidden = revealedHiddenCids.Contains(primaryCid);
+            if (isRevealedHidden)
+                ImGui.PushStyleVar(ImGuiStyleVar.Alpha, ImGui.GetStyle().Alpha * 0.4f);
+            ImGui.PushID((int)primaryCid);
+            
+            // Handle row selection with SHIFT+click/drag on character column
+            if (isShiftHeld && !isPopupOpen)
+            {
+                isRowSelected = TableCore.HandleShiftSelection(dispRowIdx, _selectedDisplayRowIndices, ref _isSelectingRows, ref _selectionStartDisplayRow);
+            }
+            
+            // Determine text color - use preferred character colors if enabled
+            Vector4? nameColor = GetEffectiveCharacterColor(primaryCid, settings, dispRow.Color ?? settings.CharacterColumnColor);
+            if (isRowSelected)
+            {
+                var baseColor = nameColor ?? _config.DefaultTextColor;
+                nameColor = ColorUtils.Invert(baseColor);
+            }
+            
+            // Check if this row has retainer breakdown data and if we should show it
+            var hasRetainerBreakdown = settings.ShowRetainerBreakdown && dispRow.HasRetainerData && !dispRow.IsMerged;
+            
+            if (hasRetainerBreakdown)
+            {
+                // Draw expandable tree node for characters with retainers
+                // Use character ID for Character mode, row name for grouped modes
+                var isCharacterMode = settings.GroupingMode == TableGroupingMode.Character;
+                var isExpanded = isCharacterMode 
+                    ? _expandedCharacterIds.Contains(primaryCid)
+                    : _expandedGroupNames.Contains(dispRow.Name);
+                
+                // Apply color if set
+                if (nameColor.HasValue)
+                    ImGui.PushStyleColor(ImGuiCol.Text, nameColor.Value);
+                
+                // Use a simple arrow + text approach for better table compatibility
+                var arrowText = isExpanded ? "▼ " : "▶ ";
+                var clicked = ImGui.Selectable($"{arrowText}{dispRow.Name}", false, ImGuiSelectableFlags.SpanAllColumns);
+                
+                if (nameColor.HasValue)
+                    ImGui.PopStyleColor();
+                
+                if (clicked)
+                {
+                    if (isCharacterMode)
+                    {
+                        if (isExpanded)
+                            _expandedCharacterIds.Remove(primaryCid);
+                        else
+                            _expandedCharacterIds.Add(primaryCid);
+                    }
+                    else
+                    {
+                        if (isExpanded)
+                            _expandedGroupNames.Remove(dispRow.Name);
+                        else
+                            _expandedGroupNames.Add(dispRow.Name);
+                    }
+                }
+            }
+            else
+            {
+                DrawAlignedCellText(
+                    dispRow.Name, 
+                    nameColor, 
+                    settings.CharacterColumnHorizontalAlignment, 
+                    settings.CharacterColumnVerticalAlignment);
+            }
+            
+            // Right-click context menu on character name (only in Character mode for non-merged rows)
+            if (isRevealedHidden)
+                ImGui.PopStyleVar();
+            DrawCharacterContextMenu(dispRow, primaryCid, isRevealedHidden, showCharContextMenu, settings);
+            
+            ImGui.PopID();
+        }
+        
+        // Data columns (using display columns which include merged columns)
+        // Check if this row is expanded to show retainer breakdown - if so, show player inventory only in main row
+        var isExpandedForBreakdown = settings.ShowRetainerBreakdown && !dispRow.IsMerged && dispRow.HasRetainerData 
+            && (settings.GroupingMode == TableGroupingMode.Character 
+                ? _expandedCharacterIds.Contains(dispRow.SourceCharacterIds.FirstOrDefault())
+                : _expandedGroupNames.Contains(dispRow.Name));
+        
+        for (int dispIdx = 0; dispIdx < displayColumns.Count; dispIdx++)
+        {
+            ImGui.TableNextColumn();
+            var displayCol = displayColumns[dispIdx];
+            
+            // When expanded with retainer breakdown, show player inventory in main row
+            // Otherwise show the combined total
+            var value = (isExpandedForBreakdown && dispRow.PlayerItemCounts != null)
+                ? GetDisplayValueFromCounts(displayCol, dispRow.PlayerItemCounts, columns)
+                : GetDisplayValue(displayCol, dispRow, columns);
+            
+            // Handle column selection with SHIFT+click/drag
+            var isColumnSelected = _selectedDisplayColumnIndices.Contains(dispIdx);
+            if (isShiftHeld && !isPopupOpen)
+            {
+                isColumnSelected = TableCore.HandleShiftSelection(dispIdx, _selectedDisplayColumnIndices, ref _isSelectingColumns, ref _selectionStartDisplayColumn);
+            }
+            
+            // Apply inverted background color for selected columns
+            if (isColumnSelected)
+            {
+                ImGui.TableSetBgColor(ImGuiTableBgTarget.CellBg, ImGui.GetColorU32(UiColors.SelectionHighlight));
+            }
+            
+            // Determine text color - use preferred item colors if enabled, then invert if selected
+            var sourceColIdx = displayCol.SourceColumnIndices.FirstOrDefault(-1);
+            var sourceCol = sourceColIdx >= 0 && sourceColIdx < columns.Count ? columns[sourceColIdx] : null;
+            Vector4? textColor = GetEffectiveColumnColor(sourceCol, displayCol, settings, columns);
+            if (isColumnSelected)
+            {
+                // Invert the color for selected columns
+                var baseColor = textColor ?? _config.DefaultTextColor;
+                textColor = ColorUtils.Invert(baseColor);
+            }
+            
+            DrawAlignedCellText(
+                FormatNumber(value, numberFormat), 
+                textColor, 
+                settings.HorizontalAlignment, 
+                settings.VerticalAlignment);
+        }
+        
     }
     
     #region Extracted Draw Helpers
@@ -749,32 +759,24 @@ public sealed partial class ItemTableWidget
     /// <summary>
     /// Draws retainer sub-rows for an expanded character row.
     /// </summary>
-    private void DrawRetainerSubRows(
+    private void DrawRetainerSubRow(
         DisplayRow dispRow,
+        int retIdx,
+        int retainerCount,
         List<DisplayColumn> displayColumns,
         IReadOnlyList<ItemColumnConfig> columns,
         IItemTableWidgetSettings settings,
         bool hideCharColumn,
-        NumberFormatConfig numberFormat,
-        ref int rowIndex)
+        NumberFormatConfig numberFormat)
     {
-        if (!settings.ShowRetainerBreakdown || dispRow.IsMerged || !dispRow.HasRetainerData)
+        var breakdown = dispRow.RetainerBreakdown;
+        if (breakdown == null || retIdx >= breakdown.Count)
             return;
-        
-        var primaryCidForExpand = dispRow.SourceCharacterIds.FirstOrDefault();
-        var isExpanded = settings.GroupingMode == TableGroupingMode.Character
-            ? _expandedCharacterIds.Contains(primaryCidForExpand)
-            : _expandedGroupNames.Contains(dispRow.Name);
-        if (!isExpanded)
-            return;
-        
-        var retainerList = dispRow.RetainerBreakdown!.ToList();
-        for (int retIdx = 0; retIdx < retainerList.Count; retIdx++)
+
         {
-            var (retainerKey, retainerCounts) = retainerList[retIdx];
-            var isLastRetainer = retIdx == retainerList.Count - 1;
-            rowIndex++;
-            
+            var (retainerKey, retainerCounts) = breakdown.ElementAt(retIdx);
+            var isLastRetainer = retIdx == retainerCount - 1;
+
             ImGui.TableNextRow();
             ImGui.TableSetBgColor(ImGuiTableBgTarget.RowBg0, ImGui.GetColorU32(UiColors.SubRowBackground));
             
@@ -815,6 +817,7 @@ public sealed partial class ItemTableWidget
     /// </summary>
     private void DrawTotalRow(
         List<DisplayRow> finalDisplayRows,
+        long[] totals,
         List<DisplayColumn> displayColumns,
         IReadOnlyList<ItemColumnConfig> columns,
         IItemTableWidgetSettings settings,
@@ -841,8 +844,8 @@ public sealed partial class ItemTableWidget
         {
             ImGui.TableNextColumn();
             var displayCol = displayColumns[dispIdx];
-            var sum = finalDisplayRows.Sum(r => GetDisplayValue(displayCol, r, columns));
-            
+            var sum = dispIdx < totals.Length ? totals[dispIdx] : 0;
+
             var isColumnSelected = _selectedDisplayColumnIndices.Contains(dispIdx);
             if (isColumnSelected)
                 ImGui.TableSetBgColor(ImGuiTableBgTarget.CellBg, ImGui.GetColorU32(UiColors.SelectionHighlight));
