@@ -9,7 +9,8 @@ namespace Kaleidoscope.Services.Resources.Capture;
 /// <summary>
 /// Subscribes to IGameInventory.InventoryChangedRaw and forwards each per-slot change
 /// to ResourceObservationService.RecordObservation. Containers not tracked by the plugin
-/// (e.g. Cosmopouch1/2) fail TryMapContainer and are dropped.
+/// (e.g. Cosmopouch1/2) fail TryMapContainer and are dropped. Free Company chest containers are
+/// left to FreeCompanyChestCapture (see <see cref="CaptureRules.ShouldRecordInventoryEvent"/>).
 /// </summary>
 public sealed class InventoryEventCapture : IDisposable, IRequiredService
 {
@@ -33,10 +34,12 @@ public sealed class InventoryEventCapture : IDisposable, IRequiredService
 
         foreach (var e in events)
         {
-            if (!ResourceCatalog.TryMapContainer((int)e.Item.ContainerType, out var container)) continue;
+            var gameType = (int)e.Item.ContainerType;
+            if (!CaptureRules.ShouldRecordInventoryEvent(gameType)) continue;
+            if (!ResourceCatalog.TryMapContainer(gameType, out var container)) continue;
 
-            var ownerId = ResolveOwnerId(e.Item.ContainerType);
-            var ownerKind = ResolveOwnerKind(e.Item.ContainerType);
+            var ownerKind = CaptureRules.ResolveOwnerKind(gameType);
+            var ownerId = ownerKind == OwnerKind.Retainer ? _gameState.GetActiveRetainerId() : _gameState.PlayerContentId;
             if (ownerId == 0) continue;
 
             var slot = (short)e.Item.InventorySlot;
@@ -62,12 +65,8 @@ public sealed class InventoryEventCapture : IDisposable, IRequiredService
             if (e is InventoryItemChangedArgs changed && changed.OldItemState.BaseItemId != itemId && changed.OldItemState.BaseItemId != 0)
                 RecordCleared(ownerId, ownerKind, container, slot, changed.OldItemState.BaseItemId, parentId);
 
-            var flags = ResourceFlags.None;
-            if (e.Item.IsHq)
-                flags |= ResourceFlags.HQ;
             var isCollectable = e.Item.IsCollectable;
-            if (isCollectable)
-                flags |= ResourceFlags.Collectable;
+            var (spiritbond, collectability) = CaptureRules.SplitSpiritbondOrCollectability((ushort)e.Item.SpiritbondOrCollectability, isCollectable);
 
             _service.RecordObservation(new ResourceObservation
             {
@@ -80,9 +79,9 @@ public sealed class InventoryEventCapture : IDisposable, IRequiredService
                     Slot      = slot,
                 },
                 Quantity       = e.Item.Quantity,
-                Flags          = flags,
-                Spiritbond     = (ushort)(isCollectable ? 0 : e.Item.SpiritbondOrCollectability),
-                Collectability = (ushort)(isCollectable ? e.Item.SpiritbondOrCollectability : 0),
+                Flags          = CaptureRules.BuildFlags(e.Item.IsHq, isCollectable),
+                Spiritbond     = spiritbond,
+                Collectability = collectability,
                 Condition      = (ushort)e.Item.Condition,
                 GlamourId      = e.Item.GlamourId,
                 UpdatedAt      = DateTime.UtcNow,
@@ -111,35 +110,6 @@ public sealed class InventoryEventCapture : IDisposable, IRequiredService
             UpdatedAt     = DateTime.UtcNow,
             ParentOwnerId = parentId,
         });
-    }
-
-    /// <summary>
-    /// Resolve owner_id for a Dalamud GameInventoryType. Player containers → PlayerContentId.
-    /// Retainer containers → active retainer id. FC containers → 0 (FC owner resolution
-    /// is deferred; the FC chest reconcile-scan in ReconcileScanner Task 26 handles
-    /// FC bag identity properly).
-    /// </summary>
-    private ulong ResolveOwnerId(GameInventoryType type)
-    {
-        var typeInt = (int)type;
-        // Retainer page / equipped / gil / crystals / market (10000-12999)
-        if (typeInt >= 10000 && typeInt < 13000)
-            return _gameState.GetActiveRetainerId();
-
-        // FC pages / crystals / gil (20000-22999) — FC owner id resolution deferred
-        if (typeInt >= 20000 && typeInt < 23000)
-            return 0;
-
-        // Otherwise — player
-        return _gameState.PlayerContentId;
-    }
-
-    private static OwnerKind ResolveOwnerKind(GameInventoryType type)
-    {
-        var typeInt = (int)type;
-        if (typeInt >= 10000 && typeInt < 13000) return OwnerKind.Retainer;
-        if (typeInt >= 20000 && typeInt < 23000) return OwnerKind.FreeCompany;
-        return OwnerKind.Player;
     }
 
     public void Dispose() => _gameInventory.InventoryChangedRaw -= OnInventoryChangedRaw;

@@ -1,0 +1,46 @@
+name: Tests
+
+# Runs the unit tests on every push. Release workflows don't depend on this one and build only the
+# plugin project, so a failing test is reported here without blocking a release.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      # The test project compiles Dalamud-free sources straight from Kaleidoscope/, so the
+      # OtterGui / FFXIVClientStructs submodules aren't needed.
+      - uses: actions/checkout@v7
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.x.x'
+      - name: Restore
+        run: dotnet restore Kaleidoscope.Tests/Kaleidoscope.Tests.csproj
+      - name: Test
+        run: >
+          dotnet test Kaleidoscope.Tests/Kaleidoscope.Tests.csproj
+          --no-restore
+          --configuration Release
+          --nologo
+          --logger "trx;LogFileName=test-results.trx"
+          --logger "console;verbosity=normal"
+          --results-directory TestResults
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results
+          path: TestResults
+          if-no-files-found: ignore

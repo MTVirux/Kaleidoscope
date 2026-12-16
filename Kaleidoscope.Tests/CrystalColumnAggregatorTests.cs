@@ -82,4 +82,20 @@ public class CrystalColumnAggregatorTests
         Assert.Equal(5, sums[100]);
         Assert.Single(sums);
     }
+
+    [Fact]
+    public void SumPerCharacter_LeavesFreeCompanyChestOut()
+    {
+        // FC chest entries carry the observing character's id but belong to the FC; counting them
+        // would add the FC's crystals to whoever last opened the chest.
+        var inventories = new List<InventoryCacheEntry>
+        {
+            Entry(100, InventorySourceType.Player, (2u, 5)),
+            Entry(100, InventorySourceType.FreeCompany, (2u, 9000)),
+        };
+
+        var sums = CrystalColumnAggregator.SumPerCharacter(inventories, new HashSet<uint> { 2u });
+
+        Assert.Equal(5, sums[100]);
+    }
 }

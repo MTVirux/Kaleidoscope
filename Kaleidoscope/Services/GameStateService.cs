@@ -362,6 +362,28 @@ public sealed unsafe class GameStateService : IService
     }
 
     /// <summary>
+    /// Gets the current player's Free Company name via InfoProxyFreeCompany, or null if the player
+    /// is not in an FC or the proxy hasn't been filled yet.
+    /// </summary>
+    public string? GetFreeCompanyName()
+    {
+        try
+        {
+            var infoModule = InfoModule.Instance();
+            if (infoModule == null) return null;
+            var fcProxy = (InfoProxyFreeCompany*)infoModule->GetInfoProxyById(InfoProxyId.FreeCompany);
+            if (fcProxy == null || fcProxy->Id == 0) return null;
+            var name = fcProxy->NameString;
+            return string.IsNullOrEmpty(name) ? null : name;
+        }
+        catch (Exception ex)
+        {
+            LogService.Debug(LogCategory.GameState, $"GetFreeCompanyName failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
     /// Gets the Free Company Credits from the FreeCompanyCreditShop agent.
     /// Based on AutoRetainer implementation: offset 256 in the agent.
     /// </summary>

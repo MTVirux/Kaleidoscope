@@ -429,7 +429,7 @@ internal sealed class DataToolGraphView
                     var retainerVariableName = $"ItemRetainer_{seriesConfig.Id}";
                     var retainerPts = LoadAndMergePoints(retainerVariableName, "ItemRetainer_", pendingSuffix, startTime);
                     if (retainerPts != null && retainerPts.Count > 0)
-                        points = MergePlayerAndRetainerData(points, retainerPts.ToList());
+                        points = GraphSeriesGrouping.MergePlayerAndRetainerData(points, retainerPts.ToList());
                 }
 
                 // Fetch per-retainer data if breakdown is enabled
@@ -491,124 +491,6 @@ internal sealed class DataToolGraphView
             ? "ItemRetainerX_"
             : null;
         return ($"Item_{seriesConfig.Id}", "Item_", $"_{seriesConfig.Id}", perRetainerVariablePrefix);
-    }
-
-    /// <summary>
-    /// Normalizes a DateTime to UTC kind without rounding.
-    /// </summary>
-    private static DateTime NormalizeTimestamp(DateTime dt)
-        => DateTime.SpecifyKind(dt, DateTimeKind.Utc);
-
-    /// <summary>
-    /// Aggregates multiple data sources using forward-fill logic.
-    /// At each timestamp, the sum includes the last known value from each source,
-    /// ensuring proper aggregation even when sources are sampled at different times.
-    /// </summary>
-    /// <param name="points">Points tagged with a source identifier (e.g., column index or variable name).</param>
-    /// <returns>Aggregated samples with forward-filled sums at each unique timestamp.</returns>
-    private static List<(DateTime ts, float value)> AggregateWithForwardFill(
-        IEnumerable<(string source, DateTime ts, long value)> points)
-    {
-        // Group by source, keeping the latest value at each timestamp
-        var bySource = points
-            .GroupBy(p => p.source)
-            .ToDictionary(
-                g => g.Key,
-                g => g
-                    .GroupBy(p => NormalizeTimestamp(p.ts))
-                    .ToDictionary(tg => tg.Key, tg => tg.OrderByDescending(p => p.ts).First().value));
-
-        if (bySource.Count == 0)
-            return new List<(DateTime ts, float value)>();
-
-        // Collect all unique timestamps across all sources
-        var allTimestamps = bySource.Values
-            .SelectMany(d => d.Keys)
-            .Distinct()
-            .OrderBy(t => t)
-            .ToList();
-
-        // Forward-fill: track last known value per source
-        var lastValues = bySource.Keys.ToDictionary(k => k, _ => 0L);
-        var result = new List<(DateTime ts, float value)>(allTimestamps.Count);
-
-        foreach (var ts in allTimestamps)
-        {
-            foreach (var source in bySource.Keys)
-            {
-                if (bySource[source].TryGetValue(ts, out var val))
-                    lastValues[source] = val;
-            }
-
-            var sum = lastValues.Values.Sum();
-            result.Add((ts, sum));
-        }
-
-        return result;
-    }
-
-    /// <summary>
-    /// Merges player and retainer data using forward-fill logic.
-    /// This ensures that at any timestamp, we combine the latest known player value
-    /// with the latest known retainer value, even if they weren't sampled at the same time.
-    /// </summary>
-    private static List<(ulong characterId, DateTime timestamp, long value)> MergePlayerAndRetainerData(
-        IReadOnlyList<(ulong characterId, DateTime timestamp, long value)> playerPoints,
-        List<(ulong characterId, DateTime timestamp, long value)> retainerPoints)
-    {
-        // Group points by character ID first
-        var playerByChar = playerPoints
-            .GroupBy(p => p.characterId)
-            .ToDictionary(g => g.Key, g => g.OrderBy(p => p.timestamp).ToList());
-
-        var retainerByChar = retainerPoints
-            .GroupBy(p => p.characterId)
-            .ToDictionary(g => g.Key, g => g.OrderBy(p => p.timestamp).ToList());
-
-        // Get all unique character IDs
-        var allCharIds = playerByChar.Keys.Union(retainerByChar.Keys).ToList();
-
-        var mergedPoints = new List<(ulong characterId, DateTime timestamp, long value)>();
-
-        foreach (var charId in allCharIds)
-        {
-            var playerPts = playerByChar.GetValueOrDefault(charId) ?? new List<(ulong, DateTime, long)>();
-            var retPts = retainerByChar.GetValueOrDefault(charId) ?? new List<(ulong, DateTime, long)>();
-
-            // Collect all unique timestamps
-            var allTimestamps = playerPts
-                .Select(p => p.timestamp)
-                .Union(retPts.Select(p => p.timestamp))
-                .OrderBy(t => t)
-                .Distinct()
-                .ToList();
-
-            // Build lookup for player and retainer values by timestamp
-            var playerLookup = playerPts
-                .GroupBy(p => p.timestamp)
-                .ToDictionary(g => g.Key, g => g.Sum(p => p.value));
-
-            var retainerLookup = retPts
-                .GroupBy(p => p.timestamp)
-                .ToDictionary(g => g.Key, g => g.Sum(p => p.value));
-
-            // Forward-fill: carry forward the last known value for each series
-            long lastPlayerValue = 0;
-            long lastRetainerValue = 0;
-
-            foreach (var ts in allTimestamps)
-            {
-                // Update with new value if available, otherwise keep last known
-                if (playerLookup.TryGetValue(ts, out var pVal))
-                    lastPlayerValue = pVal;
-                if (retainerLookup.TryGetValue(ts, out var rVal))
-                    lastRetainerValue = rVal;
-
-                mergedPoints.Add((charId, ts, lastPlayerValue + lastRetainerValue));
-            }
-        }
-
-        return mergedPoints.OrderBy(p => p.timestamp).ToList();
     }
 
     /// <summary>
@@ -709,7 +591,7 @@ internal sealed class DataToolGraphView
         foreach (var (variableName, points) in perRetainerPointsDict)
         {
             if (points.Count == 0) continue;
-            if (!TryResolveRetainerName(variableName, retainerNames, out var retainerName)) continue;
+            if (!GraphSeriesGrouping.TryResolveRetainerName(variableName, retainerNames, out var retainerName)) continue;
 
             var retainerColor = GetRetainerSeriesColor(baseColor, retainerIndex);
 
@@ -724,31 +606,6 @@ internal sealed class DataToolGraphView
         }
 
         return result;
-    }
-
-    /// <summary>
-    /// Resolves the display name for a per-retainer variable. Handles both the new
-    /// format (ItemRetainerX_{retainerId}_{itemId}) and the old combined format (ItemRetainer_{itemId}).
-    /// Returns false when the variable name is malformed and should be skipped.
-    /// </summary>
-    private static bool TryResolveRetainerName(
-        string variableName,
-        Dictionary<ulong, string> retainerNames,
-        out string retainerName)
-    {
-        retainerName = "Retainers";
-
-        // Old format: ItemRetainer_{itemId} - show as combined "Retainers"
-        if (!variableName.StartsWith("ItemRetainerX_"))
-            return true;
-
-        // New format: ItemRetainerX_{retainerId}_{itemId}, e.g. ItemRetainerX_12345678_1234
-        var parts = variableName.Split('_');
-        if (parts.Length < 3) return false;
-        if (!ulong.TryParse(parts[1], out var retainerId)) return false;
-
-        retainerName = retainerNames.TryGetValue(retainerId, out var name) ? name : $"Retainer {retainerId}";
-        return true;
     }
 
     private void AddPerRetainerCharacterSeries(
@@ -776,7 +633,7 @@ internal sealed class DataToolGraphView
                 seriesColor = retainerColor;
             }
 
-            var samples = ToOrderedSamples(charGroup);
+            var samples = GraphSeriesGrouping.ToOrderedSamples(charGroup);
             if (samples.Count > 0)
                 result.Add((seriesName, samples, seriesColor));
         }
@@ -790,7 +647,7 @@ internal sealed class DataToolGraphView
         Vector4 retainerColor,
         ItemColumnConfig seriesConfig)
     {
-        var aggregated = ToOrderedSamples(points);
+        var aggregated = GraphSeriesGrouping.ToOrderedSamples(points);
         if (aggregated.Count > 0)
         {
             var seriesName = $"{seriesConfig.CustomName ?? defaultName} ({retainerName})";
@@ -810,14 +667,10 @@ internal sealed class DataToolGraphView
     {
         // Group by World, DataCenter, or Region
         var characterGroups = BuildCharacterLocationMap(groupingMode);
-        var byGroup = points
-            .GroupBy(p => characterGroups.TryGetValue(p.characterId, out var g) ? g : "Unknown")
-            .OrderBy(g => g.Key);
-
-        foreach (var group in byGroup)
+        foreach (var group in GraphSeriesGrouping.Group(points, p => p.characterId, groupingMode, characterGroups))
         {
             var seriesName = $"{defaultName} ({group.Key} - {retainerName})";
-            var aggregated = ToOrderedSamples(group);
+            var aggregated = GraphSeriesGrouping.ToOrderedSamples(group.Points);
             if (aggregated.Count > 0)
             {
                 var seriesColor = settings.ColorMode == Models.GraphColorMode.PreferredItemColors
@@ -910,14 +763,11 @@ internal sealed class DataToolGraphView
         var characterGroups = new Dictionary<ulong, string>();
         foreach (var (charId, worldName) in characterWorlds)
         {
-            string groupName = groupingMode switch
-            {
-                TableGroupingMode.World => worldName,
-                TableGroupingMode.DataCenter => worldData?.GetDataCenterForWorld(worldName)?.Name ?? "Unknown DC",
-                TableGroupingMode.Region => worldData?.GetRegionForWorld(worldName) ?? "Unknown Region",
-                _ => "Unknown"
-            };
-            characterGroups[charId] = groupName;
+            characterGroups[charId] = GraphSeriesGrouping.LocationFor(
+                groupingMode,
+                worldName,
+                w => worldData?.GetDataCenterForWorld(w)?.Name,
+                w => worldData?.GetRegionForWorld(w));
         }
         return characterGroups;
     }
@@ -1087,16 +937,6 @@ internal sealed class DataToolGraphView
     }
 
     /// <summary>
-    /// Orders points chronologically and projects them to float samples (simple aggregation, no forward-fill).
-    /// </summary>
-    private static List<(DateTime ts, float value)> ToOrderedSamples(
-        IEnumerable<(ulong characterId, DateTime timestamp, long value)> points)
-        => points
-            .OrderBy(p => p.timestamp)
-            .Select(p => (ts: p.timestamp, value: (float)p.value))
-            .ToList();
-
-    /// <summary>
     /// Groups flat points by the current grouping mode and builds named/colored series.
     /// For simple aggregation (no forward-fill) — used by LoadSeriesData.
     /// </summary>
@@ -1110,7 +950,7 @@ internal sealed class DataToolGraphView
         => BuildGroupedSeriesCore(
             points,
             p => p.characterId,
-            ToOrderedSamples,
+            GraphSeriesGrouping.ToOrderedSamples,
             groupIndex => settings.ColorMode == Models.GraphColorMode.PreferredItemColors
                 ? baseColor ?? GetDefaultSeriesColor(groupIndex)
                 : GetDefaultSeriesColor(groupIndex),
@@ -1132,7 +972,7 @@ internal sealed class DataToolGraphView
             p => p.characterId,
             // Key each forward-fill source by (source, character) so distinct characters are summed
             // independently; within a per-character group the character component is constant and inert.
-            pts => AggregateWithForwardFill(pts.Select(p => ($"{p.source}_{p.characterId}", p.ts, p.value))),
+            pts => GraphSeriesGrouping.AggregateWithForwardFill(pts.Select(p => ($"{p.source}_{p.characterId}", p.ts, p.value))),
             groupIndex => baseColor ?? GetDefaultSeriesColor(groupIndex),
             groupingMode, seriesLabel, baseColor, settings, isSingleItem);
 
@@ -1156,50 +996,39 @@ internal sealed class DataToolGraphView
         bool isSingleItem)
     {
         var result = new List<(string name, IReadOnlyList<(DateTime ts, float value)> samples, Vector4? color)>();
+        var characterGroups = groupingMode is TableGroupingMode.Character or TableGroupingMode.All
+            ? null
+            : BuildCharacterLocationMap(groupingMode);
+        var groups = GraphSeriesGrouping.Group(points, characterSelector, groupingMode, characterGroups);
 
-        if (groupingMode == TableGroupingMode.Character)
+        for (var groupIndex = 0; groupIndex < groups.Count; groupIndex++)
         {
-            var byCharacter = points.GroupBy(characterSelector);
-            var charIndex = 0;
-            foreach (var charGroup in byCharacter)
+            var group = groups[groupIndex];
+            var samples = aggregate(group.Points);
+            if (samples.Count == 0) continue;
+
+            if (groupingMode == TableGroupingMode.Character)
             {
-                var charName = _getCharacterDisplayName(charGroup.Key);
+                var charName = _getCharacterDisplayName(group.CharacterId);
                 var seriesName = isSingleItem ? charName : $"{seriesLabel} ({charName})";
 
                 Vector4 seriesColor;
                 if (settings.ColorMode == Models.GraphColorMode.PreferredCharacterColors)
-                    seriesColor = GetPreferredCharacterColor(charGroup.Key) ?? GetDefaultSeriesColor(charIndex);
+                    seriesColor = GetPreferredCharacterColor(group.CharacterId) ?? GetDefaultSeriesColor(groupIndex);
                 else
-                    seriesColor = baseColor ?? GetDefaultSeriesColor(charIndex);
+                    seriesColor = baseColor ?? GetDefaultSeriesColor(groupIndex);
 
-                var samples = aggregate(charGroup);
-                if (samples.Count > 0)
-                    result.Add((seriesName, samples, seriesColor));
-                charIndex++;
+                result.Add((seriesName, samples, seriesColor));
             }
-        }
-        else if (groupingMode == TableGroupingMode.All)
-        {
-            var aggregated = aggregate(points);
-            if (aggregated.Count > 0)
-                result.Add((seriesLabel, aggregated, baseColor));
-        }
-        else
-        {
-            // World / DataCenter / Region
-            var characterGroups = BuildCharacterLocationMap(groupingMode);
-            var byGroup = points
-                .GroupBy(p => characterGroups.TryGetValue(characterSelector(p), out var g) ? g : "Unknown")
-                .OrderBy(g => g.Key);
-
-            var groupIndex = 0;
-            foreach (var group in byGroup)
+            else if (groupingMode == TableGroupingMode.All)
             {
+                result.Add((seriesLabel, samples, baseColor));
+            }
+            else
+            {
+                // World / DataCenter / Region
                 var seriesName = isSingleItem ? group.Key : $"{seriesLabel} ({group.Key})";
-                var aggregated = aggregate(group);
-                if (aggregated.Count > 0)
-                    result.Add((seriesName, aggregated, groupColorSelector(groupIndex)));
-                groupIndex++;
+                result.Add((seriesName, samples, groupColorSelector(groupIndex)));
             }
         }
 

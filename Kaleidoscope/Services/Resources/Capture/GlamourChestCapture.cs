@@ -15,13 +15,12 @@ namespace Kaleidoscope.Services.Resources.Capture;
 /// is gated on the addon lifecycle plus a ~2s stabilization delay, then throttled while the window stays
 /// open to catch deposits/withdrawals. Zero idle cost: the framework tick does nothing until PostSetup flips
 /// the active flag; PreFinalize clears it. Removals produce no event, so each scan zeroes out any previously
-/// stored slot that is no longer occupied.
+/// stored (slot, item) pair that is no longer present — including a slot now holding a different item.
 /// </summary>
 public sealed class GlamourChestCapture : IDisposable, IRequiredService
 {
     private const string AddonName = "MiragePrismPrismBox";
     private const int PrismBoxSize = 8000;
-    private const uint HqItemIdOffset = 1_000_000;
     private static readonly TimeSpan StabilizationDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan RescanInterval = TimeSpan.FromSeconds(1);
 
@@ -41,7 +40,7 @@ public sealed class GlamourChestCapture : IDisposable, IRequiredService
     // one chunk per framework tick, and only commits once the full pass completes so removal
     // reconciliation never runs against a partial view.
     private int _scanIndex;
-    private HashSet<short>? _seen;
+    private HashSet<(short Slot, uint ItemId)>? _seen;
     private List<ResourceObservation>? _batch;
 
     public GlamourChestCapture(IAddonLifecycle lifecycle, IFramework framework, IClientState clientState, ResourceObservationService service, GameStateService gameState)
@@ -102,7 +101,7 @@ public sealed class GlamourChestCapture : IDisposable, IRequiredService
         if (!sweepInFlight)
         {
             _scanIndex = 0;
-            _seen = new HashSet<short>();
+            _seen = new HashSet<(short Slot, uint ItemId)>();
             _batch = new List<ResourceObservation>();
         }
 
@@ -116,18 +115,12 @@ public sealed class GlamourChestCapture : IDisposable, IRequiredService
 
         for (var i = _scanIndex; i < end; i++)
         {
-            var itemId = items[i].ItemId;
-            if (itemId == 0) continue;
+            var rawItemId = items[i].ItemId;
+            if (rawItemId == 0) continue;
 
-            var flags = ResourceFlags.None;
-            if (itemId >= HqItemIdOffset)
-            {
-                itemId -= HqItemIdOffset;
-                flags |= ResourceFlags.HQ;
-            }
-
+            var (itemId, flags) = CaptureRules.DemuxPrismBoxItemId(rawItemId);
             var slot = (short)i;
-            _seen!.Add(slot);
+            _seen!.Add((slot, itemId));
 
             _batch!.Add(new ResourceObservation
             {
@@ -162,30 +155,11 @@ public sealed class GlamourChestCapture : IDisposable, IRequiredService
         }
     }
 
-    /// <summary>Zero out any stored dresser slot that was not seen in this scan (item was withdrawn).</summary>
-    private void ReconcileRemovals(ulong pid, HashSet<short> seen, List<ResourceObservation> batch)
-    {
-        foreach (var (slot, itemId) in _service.Store.GetOccupiedSlots(pid, OwnerKind.Player, Container.GlamourChest))
-        {
-            if (seen.Contains(slot)) continue;
-
-            batch.Add(new ResourceObservation
-            {
-                Key = new ResourceKey
-                {
-                    OwnerId   = pid,
-                    OwnerKind = OwnerKind.Player,
-                    Container = Container.GlamourChest,
-                    ItemId    = itemId,
-                    Slot      = slot,
-                },
-                Quantity      = 0,
-                Flags         = ResourceFlags.None,
-                UpdatedAt     = DateTime.UtcNow,
-                ParentOwnerId = 0,
-            });
-        }
-    }
+    /// <summary>Zero out any stored dresser entry that was not seen in this scan (item was withdrawn or replaced).</summary>
+    private void ReconcileRemovals(ulong pid, HashSet<(short Slot, uint ItemId)> seen, List<ResourceObservation> batch)
+        => CaptureRules.AppendStaleSlotClears(
+            _service.Store.GetOccupiedSlots(pid, OwnerKind.Player, Container.GlamourChest), seen,
+            pid, OwnerKind.Player, Container.GlamourChest, parentOwnerId: 0, DateTime.UtcNow, batch);
 
     public void Dispose()
     {

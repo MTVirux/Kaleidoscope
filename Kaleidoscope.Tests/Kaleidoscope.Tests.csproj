@@ -19,10 +19,14 @@
     <PackageReference Include="xunit" Version="2.9.2" />
     <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="7.0.0" />
+    <!-- Same JSON library the plugin's ConfigManager uses (Dalamud ships 13.0.x). -->
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
   </ItemGroup>
 
   <!-- Compile only the Dalamud-free resource model types from the main project -->
   <ItemGroup>
+    <!-- Same global usings as the plugin, so linked sources compile identically. -->
+    <Compile Include="..\Kaleidoscope\Core\GlobalUsings.cs" />
     <Compile Include="..\Kaleidoscope\Models\Resources\*.cs" />
     <Compile Include="..\Kaleidoscope\Models\TrackedDataType.cs" />
     <Compile Include="..\Kaleidoscope\Services\Resources\ResourceCatalog.cs" />
@@ -53,5 +57,14 @@
     <Compile Include="..\Kaleidoscope\Models\Universalis\ListingsCacheEntry.cs" />
     <Compile Include="..\Kaleidoscope\Models\Universalis\RecentSalesCache.cs" />
     <Compile Include="..\Kaleidoscope\Models\Universalis\PriceTrackingSettings.cs" />
+    <Compile Include="..\Kaleidoscope\Models\Universalis\UniversalisSocketModels.cs" />
+    <Compile Include="..\Kaleidoscope\Services\Universalis\UniversalisBsonParser.cs" />
+    <Compile Include="..\Kaleidoscope\Services\Resources\Capture\CaptureRules.cs" />
+    <Compile Include="..\Kaleidoscope\Gui\Widgets\TableGroupingMode.cs" />
+    <Compile Include="..\Kaleidoscope\Gui\Widgets\ItemInventoryRows.cs" />
+    <Compile Include="..\Kaleidoscope\Gui\MainWindow\Tools\Data\DataTool\GraphSeriesGrouping.cs" />
+    <!-- Config loading: ConfigManager logs through LogService, stubbed in Stubs/LogServiceStub.cs. -->
+    <Compile Include="..\Kaleidoscope\Config\ConfigManager.cs" />
+    <Compile Include="..\Kaleidoscope\Configuration.Enums.cs" />
   </ItemGroup>
 </Project>

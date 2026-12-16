@@ -119,6 +119,10 @@ public sealed class InventoryValuationService : IService, IDisposable
         {
             if (!includeRetainers && cache.SourceType == Models.Inventory.InventorySourceType.Retainer)
                 continue;
+            // FC chest and FC gil belong to the Free Company, not the character, so they stay out of
+            // the character's value (they're shown in the inventory views instead).
+            if (cache.SourceType == Models.Inventory.InventorySourceType.FreeCompany)
+                continue;
 
             gilValue += cache.Gil;
 
@@ -418,6 +422,8 @@ public sealed class InventoryValuationService : IService, IDisposable
             foreach (var cache in caches)
             {
                 if (!includeRetainers && cache.SourceType == Models.Inventory.InventorySourceType.Retainer)
+                    continue;
+                if (cache.SourceType == Models.Inventory.InventorySourceType.FreeCompany)
                     continue;
 
                 foreach (var item in cache.Items)

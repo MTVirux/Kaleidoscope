@@ -1,4 +1,5 @@
 using Dalamud.Plugin.Services;
+using FFXIVClientStructs.FFXIV.Client.Game;
 using Kaleidoscope.Models.Resources;
 using Kaleidoscope.Services.Database;
 using OtterGui.Services;
@@ -61,7 +62,7 @@ public sealed class MemoryPoller : IDisposable, IRequiredService
         // holds 0 gil, so a 0 read means "not loaded" — skip it. Recording it would overwrite the
         // stored value and persist across restarts (characters showing 0 gil on game restart).
         var playerGil = im->GetGil();
-        if (playerGil > 0)
+        if (CaptureRules.ShouldRecordPlayerGil(playerGil))
             Observe(pid, ResourceCatalog.GilItemId,     playerGil,                 Container.SpecialPlayer);
         Observe(pid, ResourceCatalog.MGPItemId,         im->GetGoldSaucerCoin(),   Container.SpecialPlayer);
         Observe(pid, ResourceCatalog.WolfMarksItemId,   im->GetWolfMarks(),        Container.SpecialPlayer);
@@ -74,11 +75,15 @@ public sealed class MemoryPoller : IDisposable, IRequiredService
         if (fcCredits.HasValue)
             Observe(pid, ResourceCatalog.FCCreditsItemId, fcCredits.Value, Container.SpecialFreeCompany);
 
-        // Free Company gil — only meaningful when player is in an FC.
+        // Free Company gil — only meaningful when player is in an FC, and only trustworthy once the
+        // server has sent the FC gil container: before that GetFreeCompanyGil() reads 0, which used
+        // to overwrite the stored value. A real 0 is recorded by FreeCompanyChestCapture while the
+        // chest window is open.
         var fcId = _gameState.GetFreeCompanyId();
-        if (fcId != 0)
+        InventoryContainer* fcGilContainer = fcId != 0 ? im->GetInventoryContainer(InventoryType.FreeCompanyGil) : null;
+        var fcGil = fcGilContainer != null ? im->GetFreeCompanyGil() : 0;
+        if (fcId != 0 && CaptureRules.ShouldRecordFreeCompanyGil(fcGilContainer != null && fcGilContainer->IsLoaded, fcGil, chestOpen: false))
         {
-            var fcGil = im->GetFreeCompanyGil();
             _service.RecordObservation(new ResourceObservation
             {
                 Key = new ResourceKey

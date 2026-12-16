@@ -610,8 +610,14 @@ internal sealed class DataToolTableView : IDisposable
 
                     if (cache.SourceType == Kaleidoscope.Models.Inventory.InventorySourceType.Player)
                     {
+                        // Glamour Dresser / Armoire copies are the character's own storage: they count
+                        // toward the character's total (matching the Item_{id} history series) and get
+                        // their own breakdown rows so the expanded view still adds up.
+                        var dresserCount = SumGlamourStorage(cache, column.Id, Kaleidoscope.Models.Resources.Container.GlamourChest);
+                        var armoireCount = SumGlamourStorage(cache, column.Id, Kaleidoscope.Models.Resources.Container.Armoire);
+
                         // Always add player inventory to total
-                        row.ItemCounts[column.Id] += count;
+                        row.ItemCounts[column.Id] += count + dresserCount + armoireCount;
 
                         // If showing breakdown, also track player-only counts
                         if (showRetainerBreakdown)
@@ -619,6 +625,9 @@ internal sealed class DataToolTableView : IDisposable
                             row.PlayerItemCounts ??= new Dictionary<uint, long>();
                             row.PlayerItemCounts.TryAdd(column.Id, 0);
                             row.PlayerItemCounts[column.Id] += count;
+
+                            AddStorageBreakdown(row, column.Id, "Glamour Dresser", dresserCount);
+                            AddStorageBreakdown(row, column.Id, "Armoire", armoireCount);
                         }
                     }
                     else if (cache.SourceType == Kaleidoscope.Models.Inventory.InventorySourceType.Retainer)
@@ -656,6 +665,37 @@ internal sealed class DataToolTableView : IDisposable
                 _logDebug($"PopulateItemData error: {ex.Message}");
             }
         }
+    }
+
+    private static long SumGlamourStorage(Kaleidoscope.Models.Inventory.InventoryCacheEntry cache, uint itemId, Kaleidoscope.Models.Resources.Container container)
+    {
+        long sum = 0;
+        foreach (var item in cache.GlamourStorageItems)
+        {
+            if (item.ItemId == itemId && item.ContainerType == (uint)container)
+                sum += item.Quantity;
+        }
+        return sum;
+    }
+
+    /// <summary>
+    /// Adds a Glamour Dresser / Armoire child row to the breakdown. Unlike retainers these are only
+    /// listed when they hold the item, so characters without stored copies don't grow empty rows.
+    /// Keyed with id 0, which no real retainer uses.
+    /// </summary>
+    private static void AddStorageBreakdown(ItemTableCharacterRow row, uint columnId, string name, long count)
+    {
+        if (count <= 0) return;
+
+        row.RetainerBreakdown ??= new Dictionary<(ulong, string), Dictionary<uint, long>>();
+        var key = (0UL, name);
+        if (!row.RetainerBreakdown.TryGetValue(key, out var counts))
+        {
+            counts = new Dictionary<uint, long>();
+            row.RetainerBreakdown[key] = counts;
+        }
+        counts.TryGetValue(columnId, out var current);
+        counts[columnId] = current + count;
     }
 
     private void ApplyGilMerging(Dictionary<ulong, ItemTableCharacterRow> rows)

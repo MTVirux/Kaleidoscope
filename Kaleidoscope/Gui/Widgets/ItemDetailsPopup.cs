@@ -12,22 +12,6 @@ using Kaleidoscope.Services.Universalis;
 namespace Kaleidoscope.Gui.Widgets;
 
 /// <summary>
-/// Data for a single inventory row showing item distribution per character/retainer.
-/// </summary>
-public sealed class ItemInventoryRow
-{
-    public ulong CharacterId { get; set; }
-    public string CharacterName { get; set; } = string.Empty;
-    public string? WorldName { get; set; }
-    public bool IsRetainer { get; set; }
-    public ulong RetainerId { get; set; }
-    public string? RetainerName { get; set; }
-    public int Quantity { get; set; }
-    public long UnitPrice { get; set; }
-    public long TotalValue { get; set; }
-}
-
-/// <summary>
 /// A popup window that displays current listings and recent sales for a market item.
 /// </summary>
 public sealed class ItemDetailsPopup
@@ -69,6 +53,7 @@ public sealed class ItemDetailsPopup
     private bool _inventoryLoading;
     private long _inventoryUnitPrice;
     private int _inventoryTotalQuantity;
+    private int _inventoryGlamourStorageQuantity;
     private long _inventoryTotalValue;
 
     // Focus state - used to bring window to front when opened
@@ -115,6 +100,7 @@ public sealed class ItemDetailsPopup
         _inventoryLoading = false;
         _inventoryUnitPrice = 0;
         _inventoryTotalQuantity = 0;
+        _inventoryGlamourStorageQuantity = 0;
         _inventoryTotalValue = 0;
 
         // Start async loading for all data sources
@@ -729,7 +715,10 @@ public sealed class ItemDetailsPopup
         }
 
         // Summary
-        ImGui.TextUnformatted($"Total: {_inventoryTotalQuantity:N0} owned | Value: {FormatUtils.FormatGil(_inventoryTotalValue)}");
+        var storageNote = _inventoryGlamourStorageQuantity > 0
+            ? $" ({_inventoryGlamourStorageQuantity:N0} in glamour storage, not valued)"
+            : string.Empty;
+        ImGui.TextUnformatted($"Total: {_inventoryTotalQuantity:N0} owned{storageNote} | Value: {FormatUtils.FormatGil(_inventoryTotalValue)}");
         if (_inventoryUnitPrice > 0)
         {
             ImGui.SameLine();
@@ -757,12 +746,12 @@ public sealed class ItemDetailsPopup
 
                 // Name column
                 ImGui.TableNextColumn();
-                if (row.IsRetainer)
+                if (row.Kind != ItemInventoryRowKind.Character)
                 {
-                    // Indent retainers under their character
+                    // Indent retainers and storages under their character
                     ImGui.TextDisabled("  └");
                     ImGui.SameLine();
-                    ImGui.TextUnformatted(row.RetainerName ?? "Unknown Retainer");
+                    ImGui.TextUnformatted(row.SubRowLabel);
                 }
                 else
                 {
@@ -811,6 +800,7 @@ public sealed class ItemDetailsPopup
         _inventoryRows.Clear();
         _inventoryUnitPrice = 0;
         _inventoryTotalQuantity = 0;
+        _inventoryGlamourStorageQuantity = 0;
         _inventoryTotalValue = 0;
 
         if (_inventoryCacheService == null || _currentItemId == 0)
@@ -824,6 +814,7 @@ public sealed class ItemDetailsPopup
             _inventoryRows = aggregation.Rows;
             _inventoryUnitPrice = aggregation.UnitPrice;
             _inventoryTotalQuantity = aggregation.TotalQuantity;
+            _inventoryGlamourStorageQuantity = aggregation.GlamourStorageQuantity;
             _inventoryTotalValue = aggregation.TotalValue;
         }
         catch (Exception ex)

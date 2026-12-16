@@ -1,14 +1,19 @@
 namespace Kaleidoscope.Models.Inventory;
 
 /// <summary>
-/// Type of inventory source (player or retainer).
+/// Type of inventory source (player, retainer or Free Company chest).
 /// </summary>
 public enum InventorySourceType
 {
     /// <summary>Player's own inventory.</summary>
     Player = 0,
     /// <summary>Retainer's inventory.</summary>
-    Retainer = 1
+    Retainer = 1,
+    /// <summary>
+    /// Free Company chest. Owned by the FC, not a character: <see cref="InventoryCacheEntry.CharacterId"/>
+    /// is the character who last saw it change. Valuation and per-character totals leave it out.
+    /// </summary>
+    FreeCompany = 2,
 }
 
 /// <summary>
@@ -33,6 +38,11 @@ public sealed class InventoryCacheEntry
     public ulong RetainerId { get; set; }
 
     /// <summary>
+    /// For Free Company chest entries, the FC's ID. 0 for players and retainers.
+    /// </summary>
+    public ulong FreeCompanyId { get; set; }
+
+    /// <summary>
     /// Display name of the player or retainer.
     /// </summary>
     public string? Name { get; set; }
@@ -51,6 +61,13 @@ public sealed class InventoryCacheEntry
     /// The cached inventory items.
     /// </summary>
     public List<InventoryItemSnapshot> Items { get; set; } = new();
+
+    /// <summary>
+    /// Glamour Dresser and Armoire contents (player entries only), told apart by ContainerType.
+    /// Display-only: kept out of <see cref="Items"/> so valuation, price tracking and the existing
+    /// totals don't count stored glamour. Inventory views read this list explicitly.
+    /// </summary>
+    public List<InventoryItemSnapshot> GlamourStorageItems { get; set; } = new();
 
     /// <summary>
     /// Total gil held (convenience field, can be derived from player state or retainer data).
@@ -99,9 +116,26 @@ public sealed class InventoryCacheEntry
     /// </summary>
     public string GetCacheKey()
     {
-        return SourceType == InventorySourceType.Player
-            ? $"player_{CharacterId}"
-            : $"retainer_{CharacterId}_{RetainerId}";
+        return SourceType switch
+        {
+            InventorySourceType.Player      => $"player_{CharacterId}",
+            InventorySourceType.FreeCompany => $"fc_{FreeCompanyId}",
+            _                               => $"retainer_{CharacterId}_{RetainerId}",
+        };
+    }
+
+    /// <summary>
+    /// Quantity of an item in the Glamour Dresser and Armoire (display-only storage).
+    /// </summary>
+    public long GetGlamourStorageCount(uint itemId)
+    {
+        long count = 0;
+        foreach (var item in GlamourStorageItems)
+        {
+            if (item.ItemId == itemId)
+                count += item.Quantity;
+        }
+        return count;
     }
 
     /// <summary>

@@ -155,8 +155,8 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
             case "RetainerGil":
                 return _dbService.GetRetainerGilPerCharacter();
             case "FreeCompanyGil":
-                // FC gil is per-FC, not per-character; the active-character live path handles it.
-                return new Dictionary<ulong, long>();
+                // FC gil is stored per FC; it is shown on the character who last saw it (parent owner).
+                return _dbService.GetFreeCompanyGilPerCharacter();
             case "FreeCompanyCredits":
                 // Current-state read (last-write-wins), NOT timestamp-ordered history: a stale live
                 // history point (stamped UtcNow) would otherwise shadow an imported value stamped with

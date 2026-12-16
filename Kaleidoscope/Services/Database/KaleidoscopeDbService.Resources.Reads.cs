@@ -36,7 +36,9 @@ public sealed partial class KaleidoscopeDbService
     /// Read all inventory data from the new resources table, grouped into legacy
     /// InventoryCacheEntry shape. Used by InventoryCacheService when UseUnifiedResources
     /// is enabled. Excludes synthetic rows (Container ≥ 40000) — legacy entry shape
-    /// doesn't carry them — except the SpecialPlayer/Gil row which becomes the Gil field.
+    /// doesn't carry them — except the SpecialPlayer/Gil row which becomes the Gil field and
+    /// the Glamour Dresser / Armoire rows (40000/40001), which become the display-only
+    /// GlamourStorageItems list. Free Company chest rows become FreeCompany entries.
     /// </summary>
     public List<InventoryCacheEntry> GetAllInventoryCachesFromResources()
     {
@@ -50,7 +52,7 @@ public sealed partial class KaleidoscopeDbService
                            n.name, n.world
                     FROM resources r
                     LEFT JOIN owner_names n ON n.owner_id = r.owner_id AND n.owner_kind = r.owner_kind
-                    WHERE (r.container < 40000 OR (r.container = 90000 AND r.item_id = $gilId))
+                    WHERE (r.container <= 40001 OR (r.container = 90000 AND r.item_id = $gilId))
                       AND NOT (r.owner_kind = 1 AND r.owner_id = 0)
                     ORDER BY r.owner_kind, r.owner_id, r.container, r.slot";
             cmd.Parameters.AddWithValue("$gilId", (long)Kaleidoscope.Services.Resources.ResourceCatalog.GilItemId);
@@ -75,7 +77,7 @@ public sealed partial class KaleidoscopeDbService
                            n.name, n.world
                     FROM resources r
                     LEFT JOIN owner_names n ON n.owner_id = r.owner_id AND n.owner_kind = r.owner_kind
-                    WHERE (r.container < 40000 OR (r.container = 90000 AND r.item_id = $gilId))
+                    WHERE (r.container <= 40001 OR (r.container = 90000 AND r.item_id = $gilId))
                       AND (r.owner_id = $cid OR r.parent_owner_id = $cid)
                       AND NOT (r.owner_kind = 1 AND r.owner_id = 0)
                     ORDER BY r.owner_kind, r.owner_id, r.container, r.slot";
@@ -89,8 +91,9 @@ public sealed partial class KaleidoscopeDbService
     /// <summary>
     /// Shared row-reader for both GetAllInventoryCachesFromResources overloads. Mutates
     /// the provided dictionary in place: groups rows into entries by (OwnerId, OwnerKind),
-    /// promotes the SpecialPlayer/Gil row into the entry's Gil field, and converts
-    /// non-synthetic rows into InventoryItemSnapshot entries.
+    /// promotes gil rows into the entry's Gil field, puts Glamour Dresser / Armoire rows into
+    /// GlamourStorageItems, and converts the remaining rows into InventoryItemSnapshot entries.
+    /// Shaping rules are shared with ResourceToLegacyAdapter.
     /// </summary>
     private static void ReadResourcesIntoEntries(
         Microsoft.Data.Sqlite.SqliteCommand cmd,
@@ -120,7 +123,8 @@ public sealed partial class KaleidoscopeDbService
                 {
                     CharacterId = ownerKind == OwnerKind.Player ? ownerId : parentId,
                     RetainerId = ownerKind == OwnerKind.Retainer ? ownerId : 0,
-                    SourceType = ownerKind == OwnerKind.Player ? InventorySourceType.Player : InventorySourceType.Retainer,
+                    FreeCompanyId = ownerKind == OwnerKind.FreeCompany ? ownerId : 0,
+                    SourceType = Resources.Adapters.ResourceToLegacyAdapter.SourceTypeFor(ownerKind),
                     UpdatedAt = ts,
                     Name = r.IsDBNull(13) ? null : r.GetString(13),
                     World = r.IsDBNull(14) ? null : r.GetString(14),
@@ -128,15 +132,19 @@ public sealed partial class KaleidoscopeDbService
                 result[key] = entry;
             }
 
-            // Gil rows: player gil lives in Container.SpecialPlayer (90000); retainer gil lives in
-            // Container.RetainerGil (12000). Both populate the entry's Gil field, not Items.
-            if ((container == 90000 || container == 12000) && itemId == Kaleidoscope.Services.Resources.ResourceCatalog.GilItemId)
+            // Gil rows: player gil lives in Container.SpecialPlayer (90000), retainer gil in
+            // Container.RetainerGil (12000), FC gil in Container.FreeCompanyGil (22000). All populate
+            // the entry's Gil field, not Items.
+            if (Resources.Adapters.ResourceToLegacyAdapter.IsGilRow(container, itemId))
             {
                 entry.Gil = qty;
                 continue;
             }
 
-            entry.Items.Add(new InventoryItemSnapshot
+            var items = Resources.Adapters.ResourceToLegacyAdapter.IsGlamourStorage(container)
+                ? entry.GlamourStorageItems
+                : entry.Items;
+            items.Add(new InventoryItemSnapshot
             {
                 ItemId = itemId,
                 Quantity = (int)qty,
@@ -446,6 +454,37 @@ public sealed partial class KaleidoscopeDbService
             {
                 result[(ulong)r.GetInt64(0)] = r.GetInt64(1);
             }
+            return result;
+        });
+    }
+
+    /// <summary>
+    /// Per-character Free Company gil for the FC gil column. FC gil is stored once per FC
+    /// (owner_kind = FreeCompany, owner_id = FC id) with parent_owner_id set to the character who
+    /// last saw it change — live from MemoryPoller / FreeCompanyChestCapture, or AutoRetainer's FC
+    /// holder for imported values — so each FC's gil appears on exactly one character. If a
+    /// character is the parent of several FCs (they changed FC), the most recently updated one wins.
+    /// </summary>
+    public Dictionary<ulong, long> GetFreeCompanyGilPerCharacter()
+    {
+        var result = new Dictionary<ulong, long>();
+        return ExecuteRead("GetFreeCompanyGilPerCharacter", result, conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                    SELECT parent_owner_id, quantity
+                    FROM resources
+                    WHERE owner_kind = $okind
+                      AND container = $cont
+                      AND item_id = $gilId
+                      AND parent_owner_id != 0
+                    ORDER BY updated_at";
+            cmd.Parameters.AddWithValue("$okind", (int)OwnerKind.FreeCompany);
+            cmd.Parameters.AddWithValue("$cont", (int)Container.FreeCompanyGil);
+            cmd.Parameters.AddWithValue("$gilId", (long)Resources.ResourceCatalog.GilItemId);
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+                result[(ulong)r.GetInt64(0)] = r.GetInt64(1);
             return result;
         });
     }

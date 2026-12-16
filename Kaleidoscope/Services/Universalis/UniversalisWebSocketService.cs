@@ -268,7 +268,7 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
                 {
                     // Universalis sends BSON. ClientWebSocket has no built-in BSON support, so the
                     // payload is decoded with a hand-rolled BSON reader (see ProcessMessage /
-                    // ParseEventType / ParseBsonMessage).
+                    // UniversalisBsonParser).
                     ProcessMessage(ms.ToArray());
                 }
                 else if (result.MessageType == WebSocketMessageType.Text)
@@ -378,7 +378,8 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
     {
         try
         {
-            var eventType = ParseEventType(data);
+            // Parsing lives in UniversalisBsonParser so it can be unit-tested.
+            var eventType = UniversalisBsonParser.ParseEventType(data);
             if (string.IsNullOrEmpty(eventType))
             {
                 return;
@@ -388,399 +389,25 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
             {
                 case UniversalisSocketEvents.ListingsAdd:
                     Interlocked.Increment(ref _listingsAddCount);
-                    ProcessListingsAdd(data);
                     break;
                 case UniversalisSocketEvents.ListingsRemove:
                     Interlocked.Increment(ref _listingsRemoveCount);
-                    ProcessListingsRemove(data);
                     break;
                 case UniversalisSocketEvents.SalesAdd:
                     Interlocked.Increment(ref _salesAddCount);
-                    ProcessSalesAdd(data);
                     break;
                 default:
                     LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Unknown event type: {eventType}");
-                    break;
+                    return;
             }
+
+            foreach (var entry in UniversalisBsonParser.ParseFeedEntries(data, eventType, DateTime.UtcNow))
+                AddToFeed(entry);
         }
         catch (Exception ex)
         {
             LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error processing message: {ex.Message}");
         }
-    }
-
-    private string? ParseEventType(byte[] data)
-    {
-        try
-        {
-            // Simple BSON parsing for event field
-            // BSON format: int32 (size) + element* + \x00
-            if (data.Length < 5) return null;
-
-            var position = 4; // Skip size
-            while (position < data.Length - 1)
-            {
-                var elementType = data[position++];
-                if (elementType == 0) break; // End of document
-
-                // Read field name (null-terminated string)
-                var nameStart = position;
-                while (position < data.Length && data[position] != 0) position++;
-                if (position >= data.Length) return null;
-                
-                var fieldName = System.Text.Encoding.UTF8.GetString(data, nameStart, position - nameStart);
-                position++; // Skip null terminator
-
-                if (fieldName == "event" && elementType == 0x02) // String type
-                {
-                    if (position + 4 > data.Length) return null;
-                    var strLen = BitConverter.ToInt32(data, position);
-                    position += 4;
-                    if (position + strLen > data.Length) return null;
-                    return System.Text.Encoding.UTF8.GetString(data, position, strLen - 1); // -1 for null terminator
-                }
-                else
-                {
-                    // Skip this element based on type
-                    position = SkipBsonElement(data, position, elementType);
-                    if (position < 0) return null;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error parsing BSON event type: {ex.Message}");
-        }
-
-        return null;
-    }
-
-    private int SkipBsonElement(byte[] data, int position, byte elementType)
-    {
-        try
-        {
-            switch (elementType)
-            {
-                case 0x01: // Double
-                    return position + 8;
-                case 0x02: // String
-                case 0x0D: // JavaScript
-                case 0x0E: // Symbol (deprecated)
-                    if (position + 4 > data.Length) return -1;
-                    var strLen = BitConverter.ToInt32(data, position);
-                    return position + 4 + strLen;
-                case 0x03: // Document
-                case 0x04: // Array
-                    if (position + 4 > data.Length) return -1;
-                    var docLen = BitConverter.ToInt32(data, position);
-                    return position + docLen;
-                case 0x05: // Binary
-                    if (position + 4 > data.Length) return -1;
-                    var binLen = BitConverter.ToInt32(data, position);
-                    return position + 5 + binLen;
-                case 0x06: // Undefined (deprecated)
-                case 0x0A: // Null
-                    return position;
-                case 0x07: // ObjectId
-                    return position + 12;
-                case 0x08: // Boolean
-                    return position + 1;
-                case 0x09: // DateTime
-                case 0x11: // Timestamp
-                case 0x12: // Int64
-                    return position + 8;
-                case 0x10: // Int32
-                    return position + 4;
-                default:
-                    return -1;
-            }
-        }
-        catch
-        {
-            return -1;
-        }
-    }
-
-    private void ProcessListingsAdd(byte[] data)
-    {
-        try
-        {
-            var parsed = ParseBsonMessage(data);
-            if (parsed == null) return;
-
-            var itemId = GetIntField(parsed, "item");
-            var worldId = GetIntField(parsed, "world");
-
-            var listings = GetArrayField(parsed, "listings");
-            if (listings == null) return;
-
-            foreach (var listing in listings)
-            {
-                var receivedAt = DateTime.UtcNow;
-                var entry = new PriceFeedEntry
-                {
-                    ReceivedAt = receivedAt,
-                    SaleTime = receivedAt,
-                    EventType = "Listing Added",
-                    ItemId = itemId,
-                    WorldId = worldId,
-                    WorldName = GetStringField(listing, "worldName"),
-                    ListingId = GetStringField(listing, "listingID"),
-                    PricePerUnit = GetIntField(listing, "pricePerUnit"),
-                    Quantity = GetIntField(listing, "quantity"),
-                    IsHq = GetBoolField(listing, "hq"),
-                    Total = GetIntField(listing, "total"),
-                    RetainerName = GetStringField(listing, "retainerName")
-                };
-
-                AddToFeed(entry);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error processing listings add: {ex.Message}");
-        }
-    }
-
-    private void ProcessListingsRemove(byte[] data)
-    {
-        try
-        {
-            var parsed = ParseBsonMessage(data);
-            if (parsed == null) return;
-
-            var itemId = GetIntField(parsed, "item");
-            var worldId = GetIntField(parsed, "world");
-
-            var listings = GetArrayField(parsed, "listings");
-            if (listings == null) return;
-
-            foreach (var listing in listings)
-            {
-                var receivedAt = DateTime.UtcNow;
-                var entry = new PriceFeedEntry
-                {
-                    ReceivedAt = receivedAt,
-                    SaleTime = receivedAt,
-                    EventType = "Listing Removed",
-                    ItemId = itemId,
-                    WorldId = worldId,
-                    WorldName = GetStringField(listing, "worldName"),
-                    ListingId = GetStringField(listing, "listingID"),
-                    PricePerUnit = GetIntField(listing, "pricePerUnit"),
-                    Quantity = GetIntField(listing, "quantity"),
-                    IsHq = GetBoolField(listing, "hq"),
-                    Total = GetIntField(listing, "total"),
-                    RetainerName = GetStringField(listing, "retainerName")
-                };
-
-                AddToFeed(entry);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error processing listings remove: {ex.Message}");
-        }
-    }
-
-    private void ProcessSalesAdd(byte[] data)
-    {
-        try
-        {
-            var parsed = ParseBsonMessage(data);
-            if (parsed == null) return;
-
-            var itemId = GetIntField(parsed, "item");
-            var worldId = GetIntField(parsed, "world");
-
-            var sales = GetArrayField(parsed, "sales");
-            if (sales == null) return;
-
-            foreach (var sale in sales)
-            {
-                var receivedAt = DateTime.UtcNow;
-                var entry = new PriceFeedEntry
-                {
-                    ReceivedAt = receivedAt,
-                    SaleTime = GetSaleTime(sale, receivedAt),
-                    EventType = "Sale",
-                    ItemId = itemId,
-                    WorldId = worldId,
-                    WorldName = GetStringField(sale, "worldName"),
-                    PricePerUnit = GetIntField(sale, "pricePerUnit"),
-                    Quantity = GetIntField(sale, "quantity"),
-                    IsHq = GetBoolField(sale, "hq"),
-                    Total = GetIntField(sale, "total"),
-                    BuyerName = GetStringField(sale, "buyerName"),
-                    OnMannequin = GetBoolField(sale, "onMannequin")
-                };
-
-                AddToFeed(entry);
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] Error processing sales add: {ex.Message}");
-        }
-    }
-
-    private Dictionary<string, object?>? ParseBsonMessage(byte[] data)
-    {
-        // Simple BSON to Dictionary parser for our specific use case
-        var result = new Dictionary<string, object?>();
-        
-        try
-        {
-            if (data.Length < 5) return null;
-            
-            var position = 4; // Skip document size
-            while (position < data.Length - 1)
-            {
-                var elementType = data[position++];
-                if (elementType == 0) break;
-
-                // Read field name
-                var nameStart = position;
-                while (position < data.Length && data[position] != 0) position++;
-                if (position >= data.Length) return result;
-                
-                var fieldName = System.Text.Encoding.UTF8.GetString(data, nameStart, position - nameStart);
-                position++;
-
-                var (value, newPos) = ParseBsonValue(data, position, elementType);
-                result[fieldName] = value;
-                position = newPos;
-            }
-        }
-        catch (Exception ex)
-        {
-            LogService.Verbose(LogCategory.Universalis, $"[UniversalisWebSocket] BSON parse error: {ex.Message}");
-        }
-
-        return result;
-    }
-
-    private (object? value, int newPosition) ParseBsonValue(byte[] data, int position, byte elementType)
-    {
-        try
-        {
-            switch (elementType)
-            {
-                case 0x01: // Double
-                    return (BitConverter.ToDouble(data, position), position + 8);
-                
-                case 0x02: // String
-                    var strLen = BitConverter.ToInt32(data, position);
-                    var str = System.Text.Encoding.UTF8.GetString(data, position + 4, strLen - 1);
-                    return (str, position + 4 + strLen);
-                
-                case 0x03: // Document
-                    var docLen = BitConverter.ToInt32(data, position);
-                    var docData = new byte[docLen];
-                    Array.Copy(data, position, docData, 0, docLen);
-                    return (ParseBsonMessage(docData), position + docLen);
-                
-                case 0x04: // Array
-                    var arrLen = BitConverter.ToInt32(data, position);
-                    var arrData = new byte[arrLen];
-                    Array.Copy(data, position, arrData, 0, arrLen);
-                    var arrDict = ParseBsonMessage(arrData);
-                    var list = arrDict?.Values.ToList();
-                    return (list, position + arrLen);
-                
-                case 0x08: // Boolean
-                    return (data[position] != 0, position + 1);
-
-                case 0x09: // UTC datetime (int64 ms since the Unix epoch)
-                    return (FromUnixMilliseconds(BitConverter.ToInt64(data, position)), position + 8);
-
-                case 0x10: // Int32
-                    return (BitConverter.ToInt32(data, position), position + 4);
-                
-                case 0x12: // Int64
-                    return (BitConverter.ToInt64(data, position), position + 8);
-                
-                case 0x0A: // Null
-                    return (null, position);
-                
-                default:
-                    var skipLen = SkipBsonElement(data, position, elementType);
-                    return (null, skipLen > position ? skipLen : position + 1);
-            }
-        }
-        catch
-        {
-            return (null, position + 1);
-        }
-    }
-
-    private int GetIntField(Dictionary<string, object?>? dict, string field)
-    {
-        if (dict == null || !dict.TryGetValue(field, out var val)) return 0;
-        return val switch
-        {
-            int i => i,
-            long l => (int)l,
-            double d => (int)d,
-            _ => 0
-        };
-    }
-
-    private string? GetStringField(Dictionary<string, object?>? dict, string field)
-    {
-        if (dict == null || !dict.TryGetValue(field, out var val)) return null;
-        return val switch
-        {
-            string s => s,
-            int or long or double => Convert.ToString(val, CultureInfo.InvariantCulture),
-            _ => null
-        };
-    }
-
-    private bool GetBoolField(Dictionary<string, object?>? dict, string field)
-    {
-        if (dict == null || !dict.TryGetValue(field, out var val)) return false;
-        return val is bool b && b;
-    }
-
-    private List<Dictionary<string, object?>>? GetArrayField(Dictionary<string, object?>? dict, string field)
-    {
-        if (dict == null || !dict.TryGetValue(field, out var val)) return null;
-        if (val is List<object?> list)
-        {
-            return list.OfType<Dictionary<string, object?>>().ToList();
-        }
-        return null;
-    }
-
-    private static DateTime GetSaleTime(Dictionary<string, object?> sale, DateTime now)
-    {
-        sale.TryGetValue("timestamp", out var value);
-        DateTime? time = value switch
-        {
-            DateTime dt => dt,
-            int i => FromUnixTimestamp(i),
-            long l => FromUnixTimestamp(l),
-            double d => FromUnixTimestamp((long)d),
-            _ => null,
-        };
-
-        if (time is not { } t || t <= DateTime.UnixEpoch)
-            return now;
-        return t > now ? now : t;
-    }
-
-    // Universalis sends seconds, but values this large can only be milliseconds.
-    private static DateTime? FromUnixTimestamp(long value)
-    {
-        if (value <= 0) return null;
-        return FromUnixMilliseconds(value > 100_000_000_000 ? value : value * 1000);
-    }
-
-    private static DateTime? FromUnixMilliseconds(long ms)
-    {
-        try { return DateTime.UnixEpoch.AddMilliseconds(ms); }
-        catch (ArgumentOutOfRangeException) { return null; }
     }
 
     private void AddToFeed(PriceFeedEntry entry)
@@ -964,49 +591,11 @@ public sealed class UniversalisWebSocketService : IDisposable, IService
             LogService.Debug(LogCategory.Universalis, $"[UniversalisWebSocket] Subscribed to {channels.Count} channel(s)");
     }
 
-    private byte[] CreateSubscribeMessage(string channel)
-        => CreateBsonMessage("subscribe", channel);
+    private static byte[] CreateSubscribeMessage(string channel)
+        => UniversalisBsonParser.CreateMessage("subscribe", channel);
 
-    private byte[] CreateUnsubscribeMessage(string channel)
-        => CreateBsonMessage("unsubscribe", channel);
-
-    private byte[] CreateBsonMessage(string eventType, string channel)
-    {
-        using var ms = new MemoryStream();
-        using var writer = new BinaryWriter(ms);
-
-        // We'll write the BSON document manually
-        // Format: int32 (size) + elements + 0x00
-        
-        var eventBytes = System.Text.Encoding.UTF8.GetBytes(eventType);
-        var channelBytes = System.Text.Encoding.UTF8.GetBytes(channel);
-
-        // Calculate size: 
-        // 4 (size) + 1 (type) + 6 (event\0) + 4 (strlen) + eventLen + 1 (\0)
-        //          + 1 (type) + 8 (channel\0) + 4 (strlen) + channelLen + 1 (\0)
-        //          + 1 (end marker)
-        var size = 4 + 1 + 6 + 4 + eventBytes.Length + 1 + 1 + 8 + 4 + channelBytes.Length + 1 + 1;
-
-        writer.Write(size);
-
-        writer.Write((byte)0x02); // String type
-        writer.Write(System.Text.Encoding.UTF8.GetBytes("event"));
-        writer.Write((byte)0); // null terminator
-        writer.Write(eventBytes.Length + 1); // string length including null
-        writer.Write(eventBytes);
-        writer.Write((byte)0);
-
-        writer.Write((byte)0x02); // String type
-        writer.Write(System.Text.Encoding.UTF8.GetBytes("channel"));
-        writer.Write((byte)0); // null terminator
-        writer.Write(channelBytes.Length + 1); // string length including null
-        writer.Write(channelBytes);
-        writer.Write((byte)0);
-
-        writer.Write((byte)0);
-
-        return ms.ToArray();
-    }
+    private static byte[] CreateUnsubscribeMessage(string channel)
+        => UniversalisBsonParser.CreateMessage("unsubscribe", channel);
 
     private async Task SendMessageAsync(byte[] message)
     {

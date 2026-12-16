@@ -1,5 +1,4 @@
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Game;
 using Kaleidoscope.Models.Resources;
 using Kaleidoscope.Services.Database;
 using Kaleidoscope.Services.Inventory;
@@ -13,8 +12,9 @@ namespace Kaleidoscope.Services.Resources.Capture;
 /// After a successful scan, the relevant (owner, container) entries are added to
 /// LoadedContainerSet; on retainer close, they're removed but the cached snapshot is
 /// preserved.
-/// FC chest reconcile is deferred — InventoryEventCapture handles FC bag changes while
-/// the chest is open. A future task can add an OnFreeCompanyChestReady analog.
+/// The Free Company chest has its own reconcile in FreeCompanyChestCapture, and the player's own
+/// containers are rescanned at login by PlayerLoginReconcile; all three share
+/// InventorySlotMapper.ScanContainer.
 /// </summary>
 public sealed class ReconcileScanner : IDisposable, IRequiredService
 {
@@ -51,10 +51,11 @@ public sealed class ReconcileScanner : IDisposable, IRequiredService
         // Accumulate every slot across all containers into one batch so the whole retainer sweep
         // commits under a single observation-lock acquisition rather than ~350 of them.
         var batch = new List<ResourceObservation>();
+        var parentOwnerId = _gameState.PlayerContentId;
         foreach (var type in InventoryConstants.RetainerScanContainers)
         {
             if (!ResourceCatalog.TryMapContainer((int)type, out var container)) continue;
-            ScanContainer(im, type, container, rid, OwnerKind.Retainer, batch);
+            InventorySlotMapper.ScanContainer(_service.Store, im, type, container, rid, OwnerKind.Retainer, parentOwnerId, batch);
             _loaded.Add(rid, container);
         }
 
@@ -68,44 +69,6 @@ public sealed class ReconcileScanner : IDisposable, IRequiredService
             if (ResourceCatalog.TryMapContainer((int)type, out var container))
                 _loaded.Remove(rid, container);
         }
-    }
-
-    private unsafe void ScanContainer(InventoryManager* im, InventoryType type, Container container, ulong ownerId, OwnerKind kind, List<ResourceObservation> batch)
-    {
-        var c = im->GetInventoryContainer(type);
-        if (c == null || !c->IsLoaded) return;
-
-        var parentOwnerId = kind == OwnerKind.Retainer ? _gameState.PlayerContentId : 0UL;
-
-        var seen = new HashSet<(short Slot, uint ItemId)>();
-        var live = new List<ResourceObservation>();
-        for (int i = 0; i < c->GetSize(); i++)
-        {
-            var slot = c->GetInventorySlot(i);
-            if (slot == null || slot->ItemId == 0) continue;
-
-            var key = new ResourceKey { OwnerId = ownerId, OwnerKind = kind, Container = container, ItemId = slot->ItemId, Slot = slot->Slot };
-            live.Add(InventorySlotMapper.FromInventorySlot(slot, key, parentOwnerId));
-            seen.Add((slot->Slot, slot->ItemId));
-        }
-
-        // Zero out stored entries that are no longer in the container. Queued before the live rows
-        // so the store's slot index ends up pointing at the current occupant.
-        foreach (var (slot, itemId) in _service.Store.GetOccupiedSlots(ownerId, kind, container))
-        {
-            if (seen.Contains((slot, itemId))) continue;
-
-            batch.Add(new ResourceObservation
-            {
-                Key           = new ResourceKey { OwnerId = ownerId, OwnerKind = kind, Container = container, ItemId = itemId, Slot = slot },
-                Quantity      = 0,
-                Flags         = ResourceFlags.None,
-                UpdatedAt     = DateTime.UtcNow,
-                ParentOwnerId = parentOwnerId,
-            });
-        }
-
-        batch.AddRange(live);
     }
 
     public void Dispose()
