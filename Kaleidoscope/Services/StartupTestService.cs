@@ -145,10 +145,10 @@ public sealed class StartupTestService : IRequiredService
         {
             LogService.Error(LogCategory.Database,
                 "[StartupTest] DATABASE CORRUPTION DETECTED. Use the Storage tab in Settings to run a database repair.");
-            return (false, "Database is corrupt", db.GetMaintenanceValue(KaleidoscopeDbService.IntegritySummaryKey));
+            return (false, "Database is corrupt", db.GetMaintenanceValue(Database.KaleidoscopeDbService.IntegritySummaryKey));
         }
 
-        var last = db.GetMaintenanceValue(KaleidoscopeDbService.IntegritySummaryKey);
+        var last = db.GetMaintenanceValue(Database.KaleidoscopeDbService.IntegritySummaryKey);
         return (true, last == null ? "No integrity check yet (runs in the background)" : "Last integrity check passed", last);
     }
 
