@@ -11,8 +11,12 @@ public interface ILayoutHost
 {
     // ── Layout Persistence ──────────────────────────────────────────────
 
-    /// <summary>Saves a layout with the given name and tool states.</summary>
-    void SaveLayout(string name, List<ToolLayoutState> tools);
+    /// <summary>
+    /// Saves a layout with the given name and makes it the active layout.
+    /// Pass null to save what is currently shown ("Save layout as"); pass a tool list
+    /// (e.g. an empty one for "New layout") to create that layout and show it instead.
+    /// </summary>
+    void SaveLayout(string name, List<ToolLayoutState>? tools);
 
     /// <summary>Loads a layout by name (may prompt unsaved-changes dialog).</summary>
     void LoadLayout(string name);

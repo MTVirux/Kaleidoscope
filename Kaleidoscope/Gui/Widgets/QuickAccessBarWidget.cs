@@ -33,14 +33,15 @@ public sealed class QuickAccessBarWidget
     private static readonly string[] FpsOptions = { "Custom", "240", "144", "90", "75", "60", "30", "Off" };
     private static readonly int[] FpsValues = { -1, 240, 144, 90, 75, 60, 30, 0 }; // -1 = custom, 0 = disabled
 
-    private const float BarHeight = 32f;
-    private const float ButtonWidth = 28f;
-    private const float ButtonSpacing = 4f;
-    private const float BarPadding = 8f;
-    private const float StatusIndicatorSize = 10f;
-    private const float StatusSpacing = 6f;
+    // Sizes are given at 100% UI scale and follow Dalamud's global UI scale.
+    private static float BarHeight => UiScale.Px(32f);
+    private static float ButtonWidth => UiScale.Px(28f);
+    private static float ButtonSpacing => UiScale.Px(4f);
+    private static float BarPadding => UiScale.Px(8f);
+    private static float StatusIndicatorSize => UiScale.Px(10f);
+    private static float StatusSpacing => UiScale.Px(6f);
     private const float SeparatorWidth = 1f;
-    private const float SeparatorMargin = 8f;
+    private static float SeparatorMargin => UiScale.Px(8f);
     private const uint DefaultBarBackgroundColor = 0xDD1A1A1A; // Dark semi-transparent fallback
     private const uint SaveButtonColor = 0xFF2A5A2A; // Green tint for save when dirty
     private const uint SaveButtonHoverColor = 0xFF3A7A3A;
@@ -52,7 +53,10 @@ public sealed class QuickAccessBarWidget
     private const uint PinActiveColor = 0xFF00CC00; // Green when pinned
     private const uint PinInactiveColor = 0xFF808080; // Gray when not pinned
     private const float AnimationDuration = 0.1f; // 0.1 second dropdown animation
-    private const float TopOffset = 2f; // Reduced spacing from top
+    private static float TopOffset => UiScale.Px(2f); // Reduced spacing from top
+    private static float CornerRounding => UiScale.Px(6f);
+    private static Vector2 ComboFramePadding => UiScale.Px(4f, 2f);
+    private static float ComboFrameHeight => ImGui.GetFontSize() + ComboFramePadding.Y * 2f;
 
     /// <summary>Gets the bar background color from config, falling back to the default.</summary>
     private uint BarBackgroundColor => _configurationService != null
@@ -170,12 +174,12 @@ public sealed class QuickAccessBarWidget
         var layoutTextSize = hasLayoutDropdown && filteredLayouts.Count > 0 
             ? ImGui.CalcTextSize(currentLayoutName.Length > 0 ? currentLayoutName : "Layout") 
             : Vector2.Zero;
-        var layoutDropdownWidth = hasLayoutDropdown && filteredLayouts.Count > 0 ? layoutTextSize.X + 30f : 0f; // Extra space for dropdown arrow
+        var layoutDropdownWidth = hasLayoutDropdown && filteredLayouts.Count > 0 ? layoutTextSize.X + UiScale.Px(30f) : 0f; // Extra space for dropdown arrow
         
         var hasFpsDropdown = _frameLimiterService != null;
         var currentFpsText = GetCurrentFpsDisplayText();
         var fpsTextSize = hasFpsDropdown ? ImGui.CalcTextSize(currentFpsText) : Vector2.Zero;
-        var fpsDropdownWidth = hasFpsDropdown ? fpsTextSize.X + 30f : 0f;
+        var fpsDropdownWidth = hasFpsDropdown ? fpsTextSize.X + UiScale.Px(30f) : 0f;
         
         var buttonsWidth = (ButtonWidth * buttonCount) + (ButtonSpacing * (buttonCount - 1));
         var statusWidth = statusCount > 0 ? (StatusIndicatorSize * statusCount) + (StatusSpacing * (statusCount - 1)) : 0f;
@@ -203,8 +207,8 @@ public sealed class QuickAccessBarWidget
         var dl = ImGui.GetWindowDrawList();
         var barMin = barPos;
         var barMax = barPos + new Vector2(barWidth, BarHeight);
-        dl.AddRectFilled(barMin, barMax, BarBackgroundColor, 6f);
-        dl.AddRect(barMin, barMax, 0xFF404040, 6f, ImDrawFlags.None, 1f);
+        dl.AddRectFilled(barMin, barMax, BarBackgroundColor, CornerRounding);
+        dl.AddRect(barMin, barMax, 0xFF404040, CornerRounding, ImDrawFlags.None, 1f);
 
         var buttonY = barPos.Y + (BarHeight - ButtonWidth) / 2f;
         var currentX = barPos.X + BarPadding;
@@ -279,8 +283,8 @@ public sealed class QuickAccessBarWidget
 
         currentX += SeparatorMargin;
         
-        var separatorTop = barPos.Y + 6f;
-        var separatorBottom = barPos.Y + BarHeight - 6f;
+        var separatorTop = barPos.Y + UiScale.Px(6f);
+        var separatorBottom = barPos.Y + BarHeight - UiScale.Px(6f);
         
         if (hasLayoutDropdown && filteredLayouts.Count > 0)
         {
@@ -291,9 +295,9 @@ public sealed class QuickAccessBarWidget
                 SeparatorWidth);
             currentX += SeparatorWidth + SeparatorMargin;
             
-            var comboY = barPos.Y + (BarHeight - 20f) / 2f;
+            var comboY = barPos.Y + (BarHeight - ComboFrameHeight) / 2f;
             ImGui.SetCursorScreenPos(new Vector2(currentX, comboY));
-            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(4f, 2f));
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, ComboFramePadding);
             ImGui.SetNextItemWidth(layoutDropdownWidth);
             if (ImGui.BeginCombo("##LayoutSelect", currentLayoutName, ImGuiComboFlags.NoArrowButton))
             {
@@ -322,9 +326,9 @@ public sealed class QuickAccessBarWidget
                 SeparatorWidth);
             currentX += SeparatorWidth + SeparatorMargin;
             
-            var fpsComboY = barPos.Y + (BarHeight - 20f) / 2f;
+            var fpsComboY = barPos.Y + (BarHeight - ComboFrameHeight) / 2f;
             ImGui.SetCursorScreenPos(new Vector2(currentX, fpsComboY));
-            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, new Vector2(4f, 2f));
+            ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, ComboFramePadding);
             ImGui.SetNextItemWidth(fpsDropdownWidth);
             if (ImGui.BeginCombo("##FpsSelect", currentFpsText, ImGuiComboFlags.NoArrowButton))
             {
@@ -466,7 +470,7 @@ public sealed class QuickAccessBarWidget
             bgColor = UiColors.TransparentU32;
 
         if (bgColor != UiColors.TransparentU32)
-            dl.AddRectFilled(buttonMin, buttonMax, bgColor, 4f);
+            dl.AddRectFilled(buttonMin, buttonMax, bgColor, UiScale.Px(4f));
 
         var iconText = icon.ToIconString();
         ImGui.PushFont(UiBuilder.IconFont);

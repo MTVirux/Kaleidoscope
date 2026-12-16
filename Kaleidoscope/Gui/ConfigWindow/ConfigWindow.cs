@@ -240,7 +240,7 @@ public sealed class ConfigWindow : Window, IService, IDisposable
             (io.KeyCtrl && io.KeyAlt && ImGui.IsWindowFocused(ImGuiFocusedFlags.RootAndChildWindows));
 
         // Sidebar layout: left navigation, right content
-        var sidebarWidth = 160f;
+        var sidebarWidth = Kaleidoscope.Gui.Common.UiScale.Px(160f);
         var fullSize = ImGui.GetContentRegionAvail();
 
         // Sidebar

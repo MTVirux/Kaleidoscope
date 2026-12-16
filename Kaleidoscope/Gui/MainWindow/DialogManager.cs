@@ -14,13 +14,16 @@ namespace Kaleidoscope.Gui.MainWindow;
 /// </summary>
 internal sealed class DialogManager
 {
+    // The dialogs hold the tool itself, not its index: removing another tool shifts indices,
+    // which used to retarget an open dialog to a different tool.
+
     // ── Rename Modal State ──────────────────────────────────────────────
-    private int _renameToolIndex = -1;
+    private ToolComponent? _renameTool;
     private bool _renamePopupOpen = false;
     private string _renameBuffer = string.Empty;
 
     // ── Tool Settings Window State ──────────────────────────────────────
-    private int _settingsToolIndex = -1;
+    private ToolComponent? _settingsTool;
     private bool _settingsPopupOpen = false;
 
     // ── Grid Resolution Modal State ─────────────────────────────────────
@@ -30,7 +33,7 @@ internal sealed class DialogManager
     private int _previousRows = 0;
 
     // ── Save Preset Modal State ─────────────────────────────────────────
-    private int _savePresetToolIndex = -1;
+    private ToolComponent? _savePresetTool;
     private bool _savePresetPopupOpen = false;
     private string _savePresetName = string.Empty;
     private string _savePresetDescription = string.Empty;
@@ -38,19 +41,34 @@ internal sealed class DialogManager
     /// <summary>Whether the grid resolution modal is currently open.</summary>
     public bool IsGridResolutionOpen => _gridResolutionPopupOpen;
 
-    /// <summary>Opens the rename modal for the tool at the given index.</summary>
-    public void OpenRenameModal(int toolIndex, string currentTitle)
+    /// <summary>Opens the rename modal for the given tool.</summary>
+    public void OpenRenameModal(ToolComponent tool, string currentTitle)
     {
-        _renameToolIndex = toolIndex;
+        _renameTool = tool;
         _renameBuffer = currentTitle;
         _renamePopupOpen = true;
     }
 
-    /// <summary>Opens the tool settings window for the tool at the given index.</summary>
-    public void OpenToolSettings(int toolIndex)
+    /// <summary>Opens the tool settings window for the given tool.</summary>
+    public void OpenToolSettings(ToolComponent tool)
     {
-        _settingsToolIndex = toolIndex;
+        _settingsTool = tool;
         _settingsPopupOpen = true;
+    }
+
+    /// <summary>
+    /// Whether <paramref name="tool"/> is still in the container and not being removed.
+    /// A dialog whose tool is gone closes instead of switching to whichever tool took its place.
+    /// </summary>
+    private static bool IsToolPresent(IReadOnlyList<ToolEntry> tools, ToolComponent? tool)
+    {
+        if (tool == null) return false;
+        for (var i = 0; i < tools.Count; i++)
+        {
+            if (ReferenceEquals(tools[i].Tool, tool))
+                return !tools[i].PendingRemoval;
+        }
+        return false;
     }
 
     /// <summary>Opens the grid resolution modal with current settings.</summary>
@@ -62,23 +80,43 @@ internal sealed class DialogManager
         _gridResolutionPopupOpen = true;
     }
 
-    /// <summary>Opens the save preset modal for the tool at the given index.</summary>
-    public void OpenSavePreset(int toolIndex)
+    /// <summary>Opens the save preset modal for the given tool.</summary>
+    public void OpenSavePreset(ToolComponent tool)
     {
-        _savePresetToolIndex = toolIndex;
+        _savePresetTool = tool;
         _savePresetPopupOpen = true;
         _savePresetName = string.Empty;
         _savePresetDescription = string.Empty;
     }
 
+    /// <summary>Closes a modal popup if ImGui still has it open.</summary>
+    private static void CloseModalIfOpen(string popupName)
+    {
+        var open = true;
+        if (ImGui.BeginPopupModal(popupName, ref open, ImGuiWindowFlags.AlwaysAutoResize))
+        {
+            ImGui.CloseCurrentPopup();
+            ImGui.EndPopup();
+        }
+    }
+
     /// <summary>Draws the tool rename modal if open.</summary>
     public void DrawToolRenameModal(IReadOnlyList<ToolEntry> tools, Action markDirty)
     {
-        if (_renameToolIndex < 0 || _renameToolIndex >= tools.Count)
+        if (_renameTool == null)
             return;
 
         const string popupName = "rename_tool_popup";
-        var toolToRename = tools[_renameToolIndex].Tool;
+        if (!IsToolPresent(tools, _renameTool))
+        {
+            // The tool was removed while the dialog was open.
+            CloseModalIfOpen(popupName);
+            _renameTool = null;
+            _renamePopupOpen = false;
+            return;
+        }
+
+        var toolToRename = _renameTool;
 
         if (_renamePopupOpen && !ImGui.IsPopupOpen(popupName))
         {
@@ -89,7 +127,7 @@ internal sealed class DialogManager
         {
             if (!_renamePopupOpen)
             {
-                _renameToolIndex = -1;
+                _renameTool = null;
             }
             return;
         }
@@ -131,18 +169,27 @@ internal sealed class DialogManager
 
         if (!_renamePopupOpen)
         {
-            _renameToolIndex = -1;
+            _renameTool = null;
         }
     }
 
     /// <summary>Draws the save-as-preset modal if open.</summary>
     public void DrawSavePresetModal(IReadOnlyList<ToolEntry> tools, ILayoutHost host)
     {
-        if (_savePresetToolIndex < 0 || _savePresetToolIndex >= tools.Count)
+        if (_savePresetTool == null)
             return;
 
         const string popupName = "save_preset_popup";
-        var toolToSave = tools[_savePresetToolIndex].Tool;
+        if (!IsToolPresent(tools, _savePresetTool))
+        {
+            // The tool was removed while the dialog was open.
+            CloseModalIfOpen(popupName);
+            _savePresetTool = null;
+            _savePresetPopupOpen = false;
+            return;
+        }
+
+        var toolToSave = _savePresetTool;
 
         if (_savePresetPopupOpen && !ImGui.IsPopupOpen(popupName))
         {
@@ -153,7 +200,7 @@ internal sealed class DialogManager
         {
             if (!_savePresetPopupOpen)
             {
-                _savePresetToolIndex = -1;
+                _savePresetTool = null;
             }
             return;
         }
@@ -228,27 +275,35 @@ internal sealed class DialogManager
 
         if (!_savePresetPopupOpen)
         {
-            _savePresetToolIndex = -1;
+            _savePresetTool = null;
         }
     }
 
     /// <summary>Draws the tool settings window if one is currently open.</summary>
     public void DrawToolSettingsWindow(IReadOnlyList<ToolEntry> tools, ILayoutHost host)
     {
-        if (_settingsToolIndex < 0 || _settingsToolIndex >= tools.Count)
+        if (_settingsTool == null)
             return;
 
-        var toolForSettings = tools[_settingsToolIndex].Tool;
+        if (!IsToolPresent(tools, _settingsTool))
+        {
+            // The tool was removed: close its settings instead of showing another tool's.
+            _settingsTool = null;
+            _settingsPopupOpen = false;
+            return;
+        }
+
+        var toolForSettings = _settingsTool;
         var windowTitle = $"{toolForSettings.Title ?? "Tool"} Settings###ToolSettingsWindow";
 
-        ImGui.SetNextWindowSize(new Vector2(400, 300), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(400, 300) * UiScale.Factor, ImGuiCond.FirstUseEver);
 
         if (!ImGui.Begin(windowTitle, ref _settingsPopupOpen, ImGuiWindowFlags.NoCollapse))
         {
             ImGui.End();
             if (!_settingsPopupOpen)
             {
-                _settingsToolIndex = -1;
+                _settingsTool = null;
             }
             return;
         }
@@ -291,7 +346,7 @@ internal sealed class DialogManager
 
         if (!_settingsPopupOpen)
         {
-            _settingsToolIndex = -1;
+            _settingsTool = null;
         }
     }
 
@@ -444,6 +499,10 @@ internal sealed class DialogManager
         var open = true;
         if (!ImGui.BeginPopupModal(popupName, ref open, ImGuiWindowFlags.AlwaysAutoResize))
         {
+            // The title-bar X closes the popup; treat it as Cancel. Without this the host still
+            // wants the dialog, so it reopened on the next frame and the X seemed to do nothing.
+            if (!open)
+                host.HandleUnsavedChangesChoice(UnsavedChangesChoice.Cancel);
             return;
         }
 

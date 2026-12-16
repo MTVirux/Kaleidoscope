@@ -186,37 +186,48 @@ public static class GraphLegend
             var collapsedBorderColor = ImGui.GetColorU32(colors.AxisLine);
             
             drawList.PushClipRect(plotPos, new Vector2(plotPos.X + plotSize.X, plotPos.Y + plotSize.Y), true);
-            drawList.AddRectFilled(collapsedPos, new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), collapsedBgColor, style.LegendRounding);
-            drawList.AddRect(collapsedPos, new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), collapsedBorderColor, style.LegendRounding);
-            
-            // Draw expand icon (▼) - down arrow when collapsed, centered with reduced font
-            var iconText = "▼";
-            ImGui.SetWindowFontScale(0.75f);
-            var iconTextSize = ImGui.CalcTextSize(iconText);
-            var iconPos = new Vector2(
-                collapsedPos.X + (collapsedSize - iconTextSize.X) / 2f,
-                collapsedPos.Y + (collapsedSize - iconTextSize.Y) / 2f);
-            drawList.AddText(iconPos, ImGui.GetColorU32(colors.TextSecondary), iconText);
-            ImGui.SetWindowFontScale(1.0f);
-            
-            // Handle click to expand
-            var collapsedMousePos = ImGui.GetMousePos();
-            var mouseInButton = GraphOverlay.RectContains(collapsedPos,
-                new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), collapsedMousePos);
-
-            if (mouseInButton && GraphOverlay.CanProcessInteraction())
+            try
             {
-                // Show tooltip
-                ImGui.SetTooltip("Expand legend");
-                
-                if (ImGui.IsMouseClicked(0))
+                drawList.AddRectFilled(collapsedPos, new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), collapsedBgColor, style.LegendRounding);
+                drawList.AddRect(collapsedPos, new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), collapsedBorderColor, style.LegendRounding);
+
+                // Draw expand icon (▼) - down arrow when collapsed, centered with reduced font
+                var iconText = "▼";
+                ImGui.SetWindowFontScale(0.75f);
+                try
                 {
-                    onToggleCollapse?.Invoke();
-                    collapseToggled = true;
+                    var iconTextSize = ImGui.CalcTextSize(iconText);
+                    var iconPos = new Vector2(
+                        collapsedPos.X + (collapsedSize - iconTextSize.X) / 2f,
+                        collapsedPos.Y + (collapsedSize - iconTextSize.Y) / 2f);
+                    drawList.AddText(iconPos, ImGui.GetColorU32(colors.TextSecondary), iconText);
+                }
+                finally
+                {
+                    ImGui.SetWindowFontScale(1.0f);
+                }
+
+                // Handle click to expand
+                var collapsedMousePos = ImGui.GetMousePos();
+                var mouseInButton = GraphOverlay.RectContains(collapsedPos,
+                    new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), collapsedMousePos);
+
+                if (mouseInButton && GraphOverlay.CanProcessInteraction())
+                {
+                    // Show tooltip
+                    ImGui.SetTooltip("Expand legend");
+
+                    if (ImGui.IsMouseClicked(0))
+                    {
+                        onToggleCollapse?.Invoke();
+                        collapseToggled = true;
+                    }
                 }
             }
-            
-            drawList.PopClipRect();
+            finally
+            {
+                drawList.PopClipRect();
+            }
             
             return new InsideLegendResult(collapsedPos, new Vector2(collapsedPos.X + collapsedSize, collapsedPos.Y + collapsedSize), scrollOffset, collapseToggled);
         }
@@ -254,293 +265,303 @@ public static class GraphLegend
         legendPos.Y = Math.Clamp(legendPos.Y, plotPos.Y + legendMargin, plotPos.Y + plotSize.Y - legendHeight - legendMargin);
         
         drawList.PushClipRect(plotPos, new Vector2(plotPos.X + plotSize.X, plotPos.Y + plotSize.Y), true);
-        
-        // Draw legend background
-        var bgColor = ImGui.GetColorU32(new Vector4(colors.FrameBackground.X, colors.FrameBackground.Y, colors.FrameBackground.Z, 0.85f));
-        var borderColor = ImGui.GetColorU32(colors.AxisLine);
-        drawList.AddRectFilled(legendPos, new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), bgColor, style.LegendRounding);
-        drawList.AddRect(legendPos, new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), borderColor, style.LegendRounding);
-        
-        // Track mouse interactions
-        var mousePos = ImGui.GetMousePos();
-        var mouseInLegend = GraphOverlay.RectContains(legendPos,
-            new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), mousePos);
-
-        // Handle mouse wheel scrolling (only if no other window is blocking)
-        if (mouseInLegend && needsScrolling && GraphOverlay.CanProcessInteraction())
+        try
         {
-            var wheel = ImGui.GetIO().MouseWheel;
-            if (wheel != 0)
-            {
-                scrollOffset -= wheel * rowHeight * 2f;
-            }
-        }
-        
-        var maxScrollOffset = Math.Max(0f, contentHeight - (legendHeight - padding * 2));
-        scrollOffset = Math.Clamp(scrollOffset, 0f, maxScrollOffset);
-        
-        // Calculate visible area
-        var contentAreaTop = legendPos.Y + padding;
-        var contentAreaBottom = legendPos.Y + legendHeight - padding;
-        var contentAreaRight = legendPos.X + legendWidth - padding - (needsScrolling ? scrollbarWidth + 4f : 0f);
-        
-        var yOffset = contentAreaTop - scrollOffset;
-        
-        // Track which item is being hovered for tooltip
-        string? hoveredItemName = null;
-        bool hoveredIsGroup = false;
-        
-        // Draw collapse toggle header if callback is provided
-        if (onToggleCollapse != null)
-        {
-            var headerRowTop = yOffset;
-            var headerRowBottom = yOffset + headerRowHeight;
+            // Draw legend background
+            var bgColor = ImGui.GetColorU32(new Vector4(colors.FrameBackground.X, colors.FrameBackground.Y, colors.FrameBackground.Z, 0.85f));
+            var borderColor = ImGui.GetColorU32(colors.AxisLine);
+            drawList.AddRectFilled(legendPos, new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), bgColor, style.LegendRounding);
+            drawList.AddRect(legendPos, new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), borderColor, style.LegendRounding);
             
-            if (headerRowBottom >= contentAreaTop && headerRowTop <= contentAreaBottom)
+            // Track mouse interactions
+            var mousePos = ImGui.GetMousePos();
+            var mouseInLegend = GraphOverlay.RectContains(legendPos,
+                new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), mousePos);
+
+            // Handle mouse wheel scrolling (only if no other window is blocking)
+            if (mouseInLegend && needsScrolling && GraphOverlay.CanProcessInteraction())
             {
-                var mouseInHeader = mouseInLegend &&
-                                   mousePos.X >= legendPos.X + padding &&
-                                   mousePos.X <= contentAreaRight &&
-                                   mousePos.Y >= Math.Max(headerRowTop, contentAreaTop) &&
-                                   mousePos.Y < Math.Min(headerRowBottom, contentAreaBottom);
-                
-                if (mouseInHeader && GraphOverlay.CanProcessInteraction())
+                var wheel = ImGui.GetIO().MouseWheel;
+                if (wheel != 0)
                 {
-                    // Highlight on hover
-                    var hoverColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.1f));
-                    drawList.AddRectFilled(
-                        new Vector2(legendPos.X + 2, Math.Max(headerRowTop, contentAreaTop)),
-                        new Vector2(contentAreaRight, Math.Min(headerRowBottom, contentAreaBottom)),
-                        hoverColor, 2f);
+                    scrollOffset -= wheel * rowHeight * 2f;
+                }
+            }
+            
+            var maxScrollOffset = Math.Max(0f, contentHeight - (legendHeight - padding * 2));
+            scrollOffset = Math.Clamp(scrollOffset, 0f, maxScrollOffset);
+            
+            // Calculate visible area
+            var contentAreaTop = legendPos.Y + padding;
+            var contentAreaBottom = legendPos.Y + legendHeight - padding;
+            var contentAreaRight = legendPos.X + legendWidth - padding - (needsScrolling ? scrollbarWidth + 4f : 0f);
+            
+            var yOffset = contentAreaTop - scrollOffset;
+            
+            // Track which item is being hovered for tooltip
+            string? hoveredItemName = null;
+            bool hoveredIsGroup = false;
+            
+            // Draw collapse toggle header if callback is provided
+            if (onToggleCollapse != null)
+            {
+                var headerRowTop = yOffset;
+                var headerRowBottom = yOffset + headerRowHeight;
+                
+                if (headerRowBottom >= contentAreaTop && headerRowTop <= contentAreaBottom)
+                {
+                    var mouseInHeader = mouseInLegend &&
+                                       mousePos.X >= legendPos.X + padding &&
+                                       mousePos.X <= contentAreaRight &&
+                                       mousePos.Y >= Math.Max(headerRowTop, contentAreaTop) &&
+                                       mousePos.Y < Math.Min(headerRowBottom, contentAreaBottom);
                     
-                    ImGui.SetTooltip("Collapse legend");
-                    
-                    if (ImGui.IsMouseClicked(0))
+                    if (mouseInHeader && GraphOverlay.CanProcessInteraction())
                     {
-                        onToggleCollapse.Invoke();
-                        collapseToggled = true;
+                        // Highlight on hover
+                        var hoverColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.1f));
+                        drawList.AddRectFilled(
+                            new Vector2(legendPos.X + 2, Math.Max(headerRowTop, contentAreaTop)),
+                            new Vector2(contentAreaRight, Math.Min(headerRowBottom, contentAreaBottom)),
+                            hoverColor, 2f);
+                        
+                        ImGui.SetTooltip("Collapse legend");
+                        
+                        if (ImGui.IsMouseClicked(0))
+                        {
+                            onToggleCollapse.Invoke();
+                            collapseToggled = true;
+                        }
+                    }
+                    
+                    // Draw collapse icon (▲) - up arrow when expanded, aligned with series indicators
+                    var iconText = "▲";
+                    ImGui.SetWindowFontScale(0.75f);
+                    try
+                    {
+                        var iconTextSize = ImGui.CalcTextSize(iconText);
+                        // Align X with series indicators (legendPos.X + padding), center within indicatorSize width
+                        var iconX = legendPos.X + padding + (indicatorSize - iconTextSize.X) / 2f;
+                        var iconY = yOffset + (headerRowHeight - iconTextSize.Y) / 2f;
+                        var iconPos = new Vector2(iconX, iconY);
+                        drawList.AddText(iconPos, ImGui.GetColorU32(colors.TextSecondary), iconText);
+                    }
+                    finally
+                    {
+                        ImGui.SetWindowFontScale(1.0f);
+                    }
+                    
+                    // Draw separator line under header
+                    var separatorY = headerRowBottom - 1f;
+                    if (separatorY >= contentAreaTop && separatorY <= contentAreaBottom)
+                    {
+                        var separatorColor = ImGui.GetColorU32(colors.GridLine);
+                        drawList.AddLine(
+                            new Vector2(legendPos.X + padding, separatorY),
+                            new Vector2(contentAreaRight, separatorY),
+                            separatorColor);
                     }
                 }
                 
-                // Draw collapse icon (▲) - up arrow when expanded, aligned with series indicators
-                var iconText = "▲";
-                ImGui.SetWindowFontScale(0.75f);
-                var iconTextSize = ImGui.CalcTextSize(iconText);
-                // Align X with series indicators (legendPos.X + padding), center within indicatorSize width
-                var iconX = legendPos.X + padding + (indicatorSize - iconTextSize.X) / 2f;
-                var iconY = yOffset + (headerRowHeight - iconTextSize.Y) / 2f;
-                var iconPos = new Vector2(iconX, iconY);
-                drawList.AddText(iconPos, ImGui.GetColorU32(colors.TextSecondary), iconText);
-                ImGui.SetWindowFontScale(1.0f);
+                yOffset += headerRowHeight;
+            }
+            
+            // Draw groups first
+            if (data.Groups != null)
+            {
+                foreach (var group in data.Groups)
+                {
+                    var rowTop = yOffset;
+                    var rowBottom = yOffset + rowHeight;
+                    
+                    if (rowBottom >= contentAreaTop && rowTop <= contentAreaBottom)
+                    {
+                        var isHidden = hiddenGroups.Contains(group.Name);
+                        var displayAlpha = isHidden ? style.LegendHiddenAlpha : 1f;
+                        
+                        var mouseInRow = mouseInLegend && 
+                                        mousePos.X <= contentAreaRight &&
+                                        mousePos.Y >= Math.Max(rowTop, contentAreaTop) && 
+                                        mousePos.Y < Math.Min(rowBottom, contentAreaBottom) &&
+                                        rowTop >= contentAreaTop && rowBottom <= contentAreaBottom;
+                        
+                        if (mouseInRow && GraphOverlay.CanProcessInteraction() && ImGui.IsMouseClicked(0))
+                        {
+                            onToggleGroup?.Invoke(group.Name);
+                        }
+                        
+                        if (mouseInRow && GraphOverlay.CanProcessInteraction())
+                        {
+                            hoveredItemName = group.Name;
+                            hoveredIsGroup = true;
+                            var hoverColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.1f));
+                            drawList.AddRectFilled(
+                                new Vector2(legendPos.X + 2, Math.Max(rowTop, contentAreaTop)), 
+                                new Vector2(contentAreaRight, Math.Min(rowBottom, contentAreaBottom)), 
+                                hoverColor, 2f);
+                        }
+                        
+                        var indicatorY = yOffset + (rowHeight - indicatorSize) / 2;
+                        var indicatorPos = new Vector2(legendPos.X + padding, indicatorY);
+                        var colorU32 = ImGui.GetColorU32(new Vector4(group.Color.X, group.Color.Y, group.Color.Z, displayAlpha));
+                        
+                        if (isHidden)
+                        {
+                            drawList.AddRect(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendGroupIndicatorRounding, ImDrawFlags.None, style.LegendIndicatorBorderThickness);
+                        }
+                        else
+                        {
+                            drawList.AddRectFilled(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendGroupIndicatorRounding);
+                        }
+
+                        var textColor = isHidden ? colors.TextSecondary : colors.TextPrimary;
+                        var textY = yOffset + (rowHeight - ImGui.GetTextLineHeight()) / 2;
+                        var textPos = new Vector2(indicatorPos.X + indicatorSize + indicatorTextGap, textY);
+                        drawList.AddText(textPos, ImGui.GetColorU32(textColor), GetGroupLabel(group.Name));
+                    }
+                    
+                    yOffset += rowHeight;
+                }
                 
-                // Draw separator line under header
-                var separatorY = headerRowBottom - 1f;
+                // Draw separator
+                var separatorY = yOffset + separatorHeight / 2;
                 if (separatorY >= contentAreaTop && separatorY <= contentAreaBottom)
                 {
                     var separatorColor = ImGui.GetColorU32(colors.GridLine);
                     drawList.AddLine(
                         new Vector2(legendPos.X + padding, separatorY),
-                        new Vector2(contentAreaRight, separatorY),
+                        new Vector2(legendPos.X + legendWidth - padding - (needsScrolling ? scrollbarWidth + 4f : 0f), separatorY),
                         separatorColor);
                 }
+                yOffset += separatorHeight;
             }
             
-            yOffset += headerRowHeight;
-        }
-        
-        // Draw groups first
-        if (data.Groups != null)
-        {
-            foreach (var group in data.Groups)
+            // Sort series by value descending
+            var sortedSeries = GetSortedSeries(data.Series);
+            
+            // Draw each series entry
+            foreach (var series in sortedSeries)
             {
                 var rowTop = yOffset;
                 var rowBottom = yOffset + rowHeight;
                 
-                if (rowBottom >= contentAreaTop && rowTop <= contentAreaBottom)
+                if (rowBottom < contentAreaTop || rowTop > contentAreaBottom)
                 {
-                    var isHidden = hiddenGroups.Contains(group.Name);
-                    var displayAlpha = isHidden ? style.LegendHiddenAlpha : 1f;
-                    
-                    var mouseInRow = mouseInLegend && 
-                                    mousePos.X <= contentAreaRight &&
-                                    mousePos.Y >= Math.Max(rowTop, contentAreaTop) && 
-                                    mousePos.Y < Math.Min(rowBottom, contentAreaBottom) &&
-                                    rowTop >= contentAreaTop && rowBottom <= contentAreaBottom;
-                    
-                    if (mouseInRow && GraphOverlay.CanProcessInteraction() && ImGui.IsMouseClicked(0))
-                    {
-                        onToggleGroup?.Invoke(group.Name);
-                    }
-                    
-                    if (mouseInRow && GraphOverlay.CanProcessInteraction())
-                    {
-                        hoveredItemName = group.Name;
-                        hoveredIsGroup = true;
-                        var hoverColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.1f));
-                        drawList.AddRectFilled(
-                            new Vector2(legendPos.X + 2, Math.Max(rowTop, contentAreaTop)), 
-                            new Vector2(contentAreaRight, Math.Min(rowBottom, contentAreaBottom)), 
-                            hoverColor, 2f);
-                    }
-                    
+                    yOffset += rowHeight;
+                    continue;
+                }
+                
+                var isDirectlyHidden = hiddenSeries.Contains(series.Name);
+                var isHiddenViaGroup = IsSeriesHiddenViaGroup(series, hiddenGroups);
+                var isHidden = isDirectlyHidden || isHiddenViaGroup;
+                var displayAlpha = isHidden ? style.LegendHiddenAlpha : 1f;
+                
+                var mouseInRow = mouseInLegend && 
+                                mousePos.X <= contentAreaRight &&
+                                mousePos.Y >= Math.Max(rowTop, contentAreaTop) && 
+                                mousePos.Y < Math.Min(rowBottom, contentAreaBottom) &&
+                                rowTop >= contentAreaTop && rowBottom <= contentAreaBottom;
+                
+                if (mouseInRow && GraphOverlay.CanProcessInteraction() && ImGui.IsMouseClicked(0))
+                {
+                    onToggleSeries?.Invoke(series.Name);
+                }
+                
+                if (mouseInRow && GraphOverlay.CanProcessInteraction())
+                {
+                    hoveredItemName = series.Name;
+                    hoveredIsGroup = false;
+                    var hoverColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.1f));
+                    drawList.AddRectFilled(
+                        new Vector2(legendPos.X + 2, Math.Max(rowTop, contentAreaTop)), 
+                        new Vector2(contentAreaRight, Math.Min(rowBottom, contentAreaBottom)), 
+                        hoverColor, 2f);
+                }
+                
+                if (rowTop >= contentAreaTop - rowHeight && rowBottom <= contentAreaBottom + rowHeight)
+                {
                     var indicatorY = yOffset + (rowHeight - indicatorSize) / 2;
-                    var indicatorPos = new Vector2(legendPos.X + padding, indicatorY);
-                    var colorU32 = ImGui.GetColorU32(new Vector4(group.Color.X, group.Color.Y, group.Color.Z, displayAlpha));
-                    
-                    if (isHidden)
+                    if (indicatorY >= contentAreaTop - indicatorSize && indicatorY + indicatorSize <= contentAreaBottom + indicatorSize)
                     {
-                        drawList.AddRect(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendGroupIndicatorRounding, ImDrawFlags.None, style.LegendIndicatorBorderThickness);
-                    }
-                    else
-                    {
-                        drawList.AddRectFilled(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendGroupIndicatorRounding);
-                    }
+                        var indicatorPos = new Vector2(legendPos.X + padding, indicatorY);
+                        var colorU32 = ImGui.GetColorU32(new Vector4(series.Color.X, series.Color.Y, series.Color.Z, displayAlpha));
+                        
+                        if (isHidden)
+                        {
+                            drawList.AddRect(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendIndicatorRounding);
+                        }
+                        else
+                        {
+                            drawList.AddRectFilled(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendIndicatorRounding);
+                        }
 
-                    var textColor = isHidden ? colors.TextSecondary : colors.TextPrimary;
-                    var textY = yOffset + (rowHeight - ImGui.GetTextLineHeight()) / 2;
-                    var textPos = new Vector2(indicatorPos.X + indicatorSize + indicatorTextGap, textY);
-                    drawList.AddText(textPos, ImGui.GetColorU32(textColor), GetGroupLabel(group.Name));
+                        var textColor = isHidden ? colors.TextSecondary : colors.TextPrimary;
+                        var textY = yOffset + (rowHeight - ImGui.GetTextLineHeight()) / 2;
+                        if (textY >= contentAreaTop - rowHeight && textY <= contentAreaBottom)
+                        {
+                            var textPos = new Vector2(indicatorPos.X + indicatorSize + indicatorTextGap, textY);
+                            drawList.AddText(textPos, ImGui.GetColorU32(textColor), series.Name);
+                        }
+                    }
                 }
                 
                 yOffset += rowHeight;
             }
             
-            // Draw separator
-            var separatorY = yOffset + separatorHeight / 2;
-            if (separatorY >= contentAreaTop && separatorY <= contentAreaBottom)
+            // Draw scrollbar if needed
+            if (needsScrolling)
             {
-                var separatorColor = ImGui.GetColorU32(colors.GridLine);
-                drawList.AddLine(
-                    new Vector2(legendPos.X + padding, separatorY),
-                    new Vector2(legendPos.X + legendWidth - padding - (needsScrolling ? scrollbarWidth + 4f : 0f), separatorY),
-                    separatorColor);
-            }
-            yOffset += separatorHeight;
-        }
-        
-        // Sort series by value descending
-        var sortedSeries = GetSortedSeries(data.Series);
-        
-        // Draw each series entry
-        foreach (var series in sortedSeries)
-        {
-            var rowTop = yOffset;
-            var rowBottom = yOffset + rowHeight;
-            
-            if (rowBottom < contentAreaTop || rowTop > contentAreaBottom)
-            {
-                yOffset += rowHeight;
-                continue;
+                scrollOffset = DrawScrollbar(
+                    drawList,
+                    legendPos.X + legendWidth - padding - scrollbarWidth,
+                    contentAreaTop,
+                    contentAreaBottom,
+                    scrollbarWidth,
+                    contentHeight,
+                    legendHeight - padding * 2,
+                    scrollOffset,
+                    maxScrollOffset,
+                    style);
             }
             
-            var isDirectlyHidden = hiddenSeries.Contains(series.Name);
-            var isHiddenViaGroup = IsSeriesHiddenViaGroup(series, hiddenGroups);
-            var isHidden = isDirectlyHidden || isHiddenViaGroup;
-            var displayAlpha = isHidden ? style.LegendHiddenAlpha : 1f;
-            
-            var mouseInRow = mouseInLegend && 
-                            mousePos.X <= contentAreaRight &&
-                            mousePos.Y >= Math.Max(rowTop, contentAreaTop) && 
-                            mousePos.Y < Math.Min(rowBottom, contentAreaBottom) &&
-                            rowTop >= contentAreaTop && rowBottom <= contentAreaBottom;
-            
-            if (mouseInRow && GraphOverlay.CanProcessInteraction() && ImGui.IsMouseClicked(0))
+            // Show tooltip
+            var scrollbarX = legendPos.X + legendWidth - padding - scrollbarWidth;
+            var mouseOverScrollbar = needsScrolling && mousePos.X >= scrollbarX && mousePos.X <= legendPos.X + legendWidth;
+            if (mouseInLegend && !mouseOverScrollbar && hoveredItemName != null)
             {
-                onToggleSeries?.Invoke(series.Name);
-            }
-            
-            if (mouseInRow && GraphOverlay.CanProcessInteraction())
-            {
-                hoveredItemName = series.Name;
-                hoveredIsGroup = false;
-                var hoverColor = ImGui.GetColorU32(new Vector4(1f, 1f, 1f, 0.1f));
-                drawList.AddRectFilled(
-                    new Vector2(legendPos.X + 2, Math.Max(rowTop, contentAreaTop)), 
-                    new Vector2(contentAreaRight, Math.Min(rowBottom, contentAreaBottom)), 
-                    hoverColor, 2f);
-            }
-            
-            if (rowTop >= contentAreaTop - rowHeight && rowBottom <= contentAreaBottom + rowHeight)
-            {
-                var indicatorY = yOffset + (rowHeight - indicatorSize) / 2;
-                if (indicatorY >= contentAreaTop - indicatorSize && indicatorY + indicatorSize <= contentAreaBottom + indicatorSize)
+                if (hoveredIsGroup)
                 {
-                    var indicatorPos = new Vector2(legendPos.X + padding, indicatorY);
-                    var colorU32 = ImGui.GetColorU32(new Vector4(series.Color.X, series.Color.Y, series.Color.Z, displayAlpha));
-                    
-                    if (isHidden)
+                    var group = data.Groups?.FirstOrDefault(g => g.Name == hoveredItemName);
+                    if (group != null)
                     {
-                        drawList.AddRect(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendIndicatorRounding);
+                        var isHidden = hiddenGroups.Contains(group.Name);
+                        var statusText = isHidden ? " (hidden)" : "";
+                        var scrollHint = needsScrolling ? "\nScroll to see more" : "";
+                        ImGui.SetTooltip($"Group: {group.Name}{statusText}\n{group.SeriesNames.Count} series\nClick to toggle visibility{scrollHint}");
                     }
-                    else
+                }
+                else
+                {
+                    var series = sortedSeries.FirstOrDefault(s => s.Name == hoveredItemName);
+                    if (series != null)
                     {
-                        drawList.AddRectFilled(indicatorPos, new Vector2(indicatorPos.X + indicatorSize, indicatorPos.Y + indicatorSize), colorU32, style.LegendIndicatorRounding);
-                    }
-
-                    var textColor = isHidden ? colors.TextSecondary : colors.TextPrimary;
-                    var textY = yOffset + (rowHeight - ImGui.GetTextLineHeight()) / 2;
-                    if (textY >= contentAreaTop - rowHeight && textY <= contentAreaBottom)
-                    {
-                        var textPos = new Vector2(indicatorPos.X + indicatorSize + indicatorTextGap, textY);
-                        drawList.AddText(textPos, ImGui.GetColorU32(textColor), series.Name);
+                        var isDirectlyHidden = hiddenSeries.Contains(series.Name);
+                        var isHiddenViaGroup = IsSeriesHiddenViaGroup(series, hiddenGroups);
+                        var lastValue = series.PointCount > 0 ? (float)series.YValues[series.PointCount - 1] : 0f;
+                        var statusText = isDirectlyHidden ? " (hidden)" : isHiddenViaGroup ? " (hidden via group)" : "";
+                        var groupInfo = series.GroupNames is { Count: > 0 } 
+                            ? $"\nGroups: {string.Join(", ", series.GroupNames)}" 
+                            : "";
+                        var scrollHint = needsScrolling ? "\nScroll to see more" : "";
+                        ImGui.SetTooltip($"{series.Name}: {NumberFormatter.FormatCompact(lastValue)}{statusText}{groupInfo}\nClick to toggle visibility{scrollHint}");
                     }
                 }
             }
-            
-            yOffset += rowHeight;
         }
-        
-        // Draw scrollbar if needed
-        if (needsScrolling)
+        finally
         {
-            scrollOffset = DrawScrollbar(
-                drawList,
-                legendPos.X + legendWidth - padding - scrollbarWidth,
-                contentAreaTop,
-                contentAreaBottom,
-                scrollbarWidth,
-                contentHeight,
-                legendHeight - padding * 2,
-                scrollOffset,
-                maxScrollOffset,
-                style);
+            drawList.PopClipRect();
         }
-        
-        // Show tooltip
-        var scrollbarX = legendPos.X + legendWidth - padding - scrollbarWidth;
-        var mouseOverScrollbar = needsScrolling && mousePos.X >= scrollbarX && mousePos.X <= legendPos.X + legendWidth;
-        if (mouseInLegend && !mouseOverScrollbar && hoveredItemName != null)
-        {
-            if (hoveredIsGroup)
-            {
-                var group = data.Groups?.FirstOrDefault(g => g.Name == hoveredItemName);
-                if (group != null)
-                {
-                    var isHidden = hiddenGroups.Contains(group.Name);
-                    var statusText = isHidden ? " (hidden)" : "";
-                    var scrollHint = needsScrolling ? "\nScroll to see more" : "";
-                    ImGui.SetTooltip($"Group: {group.Name}{statusText}\n{group.SeriesNames.Count} series\nClick to toggle visibility{scrollHint}");
-                }
-            }
-            else
-            {
-                var series = sortedSeries.FirstOrDefault(s => s.Name == hoveredItemName);
-                if (series != null)
-                {
-                    var isDirectlyHidden = hiddenSeries.Contains(series.Name);
-                    var isHiddenViaGroup = IsSeriesHiddenViaGroup(series, hiddenGroups);
-                    var lastValue = series.PointCount > 0 ? (float)series.YValues[series.PointCount - 1] : 0f;
-                    var statusText = isDirectlyHidden ? " (hidden)" : isHiddenViaGroup ? " (hidden via group)" : "";
-                    var groupInfo = series.GroupNames is { Count: > 0 } 
-                        ? $"\nGroups: {string.Join(", ", series.GroupNames)}" 
-                        : "";
-                    var scrollHint = needsScrolling ? "\nScroll to see more" : "";
-                    ImGui.SetTooltip($"{series.Name}: {NumberFormatter.FormatCompact(lastValue)}{statusText}{groupInfo}\nClick to toggle visibility{scrollHint}");
-                }
-            }
-        }
-        
-        drawList.PopClipRect();
         
         return new InsideLegendResult(legendPos, new Vector2(legendPos.X + legendWidth, legendPos.Y + legendHeight), scrollOffset, collapseToggled);
     }

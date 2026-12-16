@@ -449,8 +449,8 @@ public sealed class WebsocketFeedTool : ToolComponent
         if (_worldSelectionWidget == null)
         {
             _worldSelectionWidget = new WorldSelectionWidget(worldData, "LiveFeedWorldFilter");
-            _worldSelectionWidget.Width = 250f;
-            _worldSelectionWidget.MaxPopupHeight = 250f;
+            _worldSelectionWidget.Width = UiScale.Px(250f);
+            _worldSelectionWidget.MaxPopupHeight = UiScale.Px(250f);
         }
 
         // Initialize widget from settings on first draw

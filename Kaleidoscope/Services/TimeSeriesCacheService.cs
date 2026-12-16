@@ -356,6 +356,9 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
 
         OnCacheUpdated?.Invoke(variable, characterId);
 
+        // Apply "Max Cache Duration" as new data arrives.
+        TrimOldDataIfDue();
+
         return true;
     }
 
@@ -427,23 +430,67 @@ public sealed class TimeSeriesCacheService : IDisposable, IRequiredService
             Interlocked.Increment(ref _version);
     }
 
-    /// <summary>
-    /// Trims old data from all cached series based on the configured time window.
-    /// Call this periodically to prevent unbounded memory growth.
-    /// </summary>
-    public void TrimOldData()
-    {
-        var cutoff = DateTime.UtcNow.AddHours(-CacheConfig.MaxCacheHours);
+    /// <summary>How often <see cref="AddPoint"/> applies "Max Cache Duration" on its own.</summary>
+    private static readonly TimeSpan TrimInterval = TimeSpan.FromMinutes(10);
 
+    /// <summary>UTC ticks of the last trim (0 = never); updated with Interlocked.</summary>
+    private long _lastTrimTicks;
+
+    /// <summary>
+    /// Trims old data from all cached series based on the configured time window
+    /// ("Max Cache Duration"). Runs periodically on its own (see <see cref="AddPoint"/>) and
+    /// when the setting changes. Each series keeps its newest point, so the current value is never lost.
+    /// </summary>
+    /// <returns>The number of points removed.</returns>
+    public int TrimOldData()
+    {
+        Interlocked.Exchange(ref _lastTrimTicks, DateTime.UtcNow.Ticks);
+        var cutoff = DateTime.UtcNow.AddHours(-Math.Max(1, CacheConfig.MaxCacheHours));
+
+        var removed = 0;
         foreach (var cache in _cache.Values)
         {
-            cache.TrimBefore(cutoff);
+            removed += cache.TrimBefore(cutoff);
         }
 
         var emptyKeys = _cache.Where(kvp => kvp.Value.PointCount == 0).Select(kvp => kvp.Key).ToList();
         foreach (var key in emptyKeys)
         {
             _cache.TryRemove(key, out _);
+        }
+
+        if (removed > 0)
+        {
+            Interlocked.Increment(ref _version);
+            LogService.Debug(LogCategory.Cache, $"[TimeSeriesCacheService] Trimmed {removed} points older than {CacheConfig.MaxCacheHours}h");
+        }
+        return removed;
+    }
+
+    /// <summary>Runs <see cref="TrimOldData"/> if the last trim is older than <see cref="TrimInterval"/>.</summary>
+    private void TrimOldDataIfDue()
+    {
+        var last = Interlocked.Read(ref _lastTrimTicks);
+        var now = DateTime.UtcNow.Ticks;
+        if (last != 0 && now - last < TrimInterval.Ticks)
+            return;
+
+        // First caller in this interval does the trim; concurrent callers skip it.
+        if (Interlocked.CompareExchange(ref _lastTrimTicks, now, last) != last)
+            return;
+
+        // The first call only starts the interval: right after startup the cache holds
+        // exactly what pre-population loaded.
+        if (last == 0)
+            return;
+
+        try
+        {
+            TrimOldData();
+        }
+        catch (Exception ex)
+        {
+            LogService.Error(LogCategory.Cache, "[TimeSeriesCacheService] Periodic cache trim failed", ex);
         }
     }
 
@@ -541,20 +588,29 @@ internal sealed class TimeSeriesCache
         }
     }
 
-    public void TrimBefore(DateTime cutoff)
+    /// <summary>
+    /// Removes points older than <paramref name="cutoff"/>, except the newest of them: it holds the
+    /// series' value at the cutoff (and its current value if nothing newer exists).
+    /// </summary>
+    /// <returns>The number of points removed.</returns>
+    public int TrimBefore(DateTime cutoff)
     {
         lock (_lock)
         {
-            var removeCount = 0;
+            var olderCount = 0;
             for (var i = 0; i < _points.Count; i++)
             {
                 if (_points[i].timestamp >= cutoff) break;
-                removeCount++;
+                olderCount++;
             }
+
+            var removeCount = olderCount - 1;
             if (removeCount > 0)
             {
                 _points.RemoveRange(0, removeCount);
+                return removeCount;
             }
+            return 0;
         }
     }
 }

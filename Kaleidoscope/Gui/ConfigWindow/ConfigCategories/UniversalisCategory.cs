@@ -536,7 +536,7 @@ public sealed class UniversalisCategory : IConfigCategory
         if (_worldSelectionWidget == null)
         {
             _worldSelectionWidget = new WorldSelectionWidget(worldData, "PriceTrackingScope");
-            _worldSelectionWidget.Width = 300f;
+            _worldSelectionWidget.Width = UiScale.Px(300f);
         }
 
         // Initialize widget from settings on first draw

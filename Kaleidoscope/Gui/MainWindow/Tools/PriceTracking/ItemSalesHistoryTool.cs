@@ -37,6 +37,12 @@ public sealed class ItemSalesHistoryTool : ToolComponent
     private uint _loadedItemId = 0;
     private DateTime _lastFetchTime = DateTime.MinValue;
 
+    // The selected item, saved with the layout. Kept here rather than read from the combo,
+    // which only knows its selection once its item list has loaded.
+    private uint _selectedItemId = 0;
+    // Set when a saved selection is restored, so its history loads on the next draw.
+    private bool _fetchRestoredSelection = false;
+
     // Settings
     private int _maxEntries = 100;
     private bool _showHqOnly = false;
@@ -94,6 +100,13 @@ public sealed class ItemSalesHistoryTool : ToolComponent
     {
         try
         {
+            if (_fetchRestoredSelection && !_isLoading)
+            {
+                _fetchRestoredSelection = false;
+                if (_selectedItemId > 0)
+                    _ = FetchHistoryAsync(_selectedItemId);
+            }
+
             if (_showActionButtons)
             {
                 DrawItemSelector();
@@ -119,21 +132,28 @@ public sealed class ItemSalesHistoryTool : ToolComponent
         ImGui.SameLine();
 
         // Item picker with icons and favorites
-        if (_itemCombo.Draw(250))
+        if (_itemCombo.Draw(UiScale.Px(250f)))
         {
-            if (_itemCombo.SelectedItemId > 0)
+            var picked = _itemCombo.SelectedItemId;
+            if (picked != _selectedItemId)
             {
-                _ = FetchHistoryAsync(_itemCombo.SelectedItemId);
+                _selectedItemId = picked;
+                NotifyToolSettingsChanged();
+            }
+
+            if (_selectedItemId > 0)
+            {
+                _ = FetchHistoryAsync(_selectedItemId);
             }
         }
 
         // Refresh button
         ImGui.SameLine();
-        if (_itemCombo.SelectedItemId > 0)
+        if (_selectedItemId > 0)
         {
             if (ImGui.Button(_isLoading ? "..." : "↻"))
             {
-                _ = FetchHistoryAsync(_itemCombo.SelectedItemId);
+                _ = FetchHistoryAsync(_selectedItemId);
             }
             if (ImGui.IsItemHovered())
             {
@@ -142,7 +162,7 @@ public sealed class ItemSalesHistoryTool : ToolComponent
         }
 
         // Show item info if selected
-        if (_itemCombo.SelectedItemId > 0 && _currentHistory != null)
+        if (_selectedItemId > 0 && _currentHistory != null)
         {
             var velocityText = $"Sales/day: {_currentHistory.RegularSaleVelocity:F1}";
             if (_currentHistory.NqSaleVelocity > 0 || _currentHistory.HqSaleVelocity > 0)
@@ -156,10 +176,11 @@ public sealed class ItemSalesHistoryTool : ToolComponent
     private void DrawFilters()
     {
         // Entry count
-        ImGui.SetNextItemWidth(100);
+        ImGui.SetNextItemWidth(UiScale.Px(100f));
         if (ImGui.InputInt("Max Entries", ref _maxEntries))
         {
             _maxEntries = Math.Clamp(_maxEntries, 10, 500);
+            NotifyToolSettingsChanged();
         }
 
         ImGui.SameLine();
@@ -168,11 +189,13 @@ public sealed class ItemSalesHistoryTool : ToolComponent
         if (ImGui.Checkbox("HQ Only", ref _showHqOnly))
         {
             if (_showHqOnly) _showNqOnly = false;
+            NotifyToolSettingsChanged();
         }
         ImGui.SameLine();
         if (ImGui.Checkbox("NQ Only", ref _showNqOnly))
         {
             if (_showNqOnly) _showHqOnly = false;
+            NotifyToolSettingsChanged();
         }
 
         ImGui.SameLine();
@@ -207,7 +230,7 @@ public sealed class ItemSalesHistoryTool : ToolComponent
 
         if (_currentHistory == null || _currentHistory.Entries == null || _currentHistory.Entries.Count == 0)
         {
-            if (_itemCombo.SelectedItemId > 0)
+            if (_selectedItemId > 0)
             {
                 ImGui.TextDisabled("No sale history found for this item.");
             }
@@ -226,7 +249,7 @@ public sealed class ItemSalesHistoryTool : ToolComponent
             RebuildFilteredHistory();
 
             var pts = _configService.Config.PriceTracking;
-            _cacheSelectedItemId = _itemCombo.SelectedItemId;
+            _cacheSelectedItemId = _selectedItemId;
             _cacheHistoryRef = _currentHistory;
             _cacheShowHqOnly = _showHqOnly;
             _cacheShowNqOnly = _showNqOnly;
@@ -310,7 +333,7 @@ public sealed class ItemSalesHistoryTool : ToolComponent
     {
         var pts = _configService.Config.PriceTracking;
         return _cachedFilteredEntries == null
-            || _cacheSelectedItemId != _itemCombo.SelectedItemId
+            || _cacheSelectedItemId != _selectedItemId
             || !ReferenceEquals(_cacheHistoryRef, _currentHistory)
             || _cacheShowHqOnly != _showHqOnly
             || _cacheShowNqOnly != _showNqOnly
@@ -339,9 +362,9 @@ public sealed class ItemSalesHistoryTool : ToolComponent
         // Filter by listing price discrepancy (configurable threshold).
         // Uses average of lowest listing and most recent sale for that world as reference.
         var priceTrackingSettings = _configService.Config.PriceTracking;
-        if (priceTrackingSettings.FilterSalesByListingPrice && _itemCombo.SelectedItemId > 0)
+        if (priceTrackingSettings.FilterSalesByListingPrice && _selectedItemId > 0)
         {
-            var itemId = (int)_itemCombo.SelectedItemId;
+            var itemId = (int)_selectedItemId;
             var listingsService = _priceTrackingService.ListingsService;
             var threshold = priceTrackingSettings.SaleDiscrepancyThreshold / 100.0;
             entries = entries.Where(e =>
@@ -403,6 +426,10 @@ public sealed class ItemSalesHistoryTool : ToolComponent
         {
             _isLoading = false;
         }
+
+        // Another item was picked while this one loaded: load that one too.
+        if (_selectedItemId > 0 && _selectedItemId != itemId)
+            _fetchRestoredSelection = true;
     }
 
     protected override bool HasToolSettings => true;
@@ -437,6 +464,7 @@ public sealed class ItemSalesHistoryTool : ToolComponent
     {
         return new Dictionary<string, object?>
         {
+            ["SelectedItemId"] = _selectedItemId,
             ["MaxEntries"] = _maxEntries,
             ["ShowHqOnly"] = _showHqOnly,
             ["ShowNqOnly"] = _showNqOnly,
@@ -455,6 +483,16 @@ public sealed class ItemSalesHistoryTool : ToolComponent
         _showHqOnly = GetSetting(settings, "ShowHqOnly", _showHqOnly);
         _showNqOnly = GetSetting(settings, "ShowNqOnly", _showNqOnly);
         _showActionButtons = GetSetting(settings, "ShowActionButtons", true);
+
+        var selectedItemId = GetSetting(settings, "SelectedItemId", 0u);
+        if (selectedItemId != _selectedItemId)
+        {
+            _selectedItemId = selectedItemId;
+            _itemCombo.SetSelection(selectedItemId);
+            _currentHistory = null;
+            _errorMessage = null;
+            _fetchRestoredSelection = selectedItemId > 0;
+        }
     }
 
     public override void Dispose()

@@ -375,17 +375,22 @@ public static class GraphControls
         ImGui.PushStyleColor(ImGuiCol.Border, colors.GridLine);
         ImGui.PushStyleColor(ImGuiCol.Text, colors.Neutral);
 
-        ImGui.SetNextItemWidth(valueBoxWidth);
-        var inputValue = currentValue;
-        if (ImGui.InputInt("##GraphValueInput", ref inputValue, 0, 0))
+        try
         {
-            // Clamp the value to valid range
-            newValue = Math.Clamp(inputValue, 1, 999);
-            changed = newValue != currentValue;
+            ImGui.SetNextItemWidth(valueBoxWidth);
+            var inputValue = currentValue;
+            if (ImGui.InputInt("##GraphValueInput", ref inputValue, 0, 0))
+            {
+                // Clamp the value to valid range
+                newValue = Math.Clamp(inputValue, 1, 999);
+                changed = newValue != currentValue;
+            }
         }
-
-        ImGui.PopStyleColor(5);
-        ImGui.PopStyleVar(2);
+        finally
+        {
+            ImGui.PopStyleColor(5);
+            ImGui.PopStyleVar(2);
+        }
 
         // "+" button
         var plusBtnPos = new Vector2(valueBoxPos.X + valueBoxWidth + spacing, contentY + 2);

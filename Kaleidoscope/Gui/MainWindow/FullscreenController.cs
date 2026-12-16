@@ -221,11 +221,15 @@ internal sealed class FullscreenController
                     _configService.MarkDirty();
                 }
 
-                _layoutEditingService.InitializeFromPersisted(
+                var recoveredEdits = _layoutEditingService.InitializeFromPersisted(
                     layout.Name,
                     targetType,
                     layout.Tools,
                     container.GridSettings);
+
+                // Unsaved edits recovered after a crash: show them, so what Save writes is what the user sees.
+                if (recoveredEdits)
+                    container.ShowRecoveredLayout(_layoutEditingService.WorkingLayout, _layoutEditingService.WorkingGridSettings);
 
                 _log.Information($"Loaded {targetType} layout '{layout.Name}' ({layout.Tools?.Count ?? 0} tools)");
             }

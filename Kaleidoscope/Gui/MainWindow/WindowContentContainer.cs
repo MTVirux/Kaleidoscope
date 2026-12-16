@@ -318,6 +318,7 @@ public sealed partial class WindowContentContainer
     /// <summary>Removes and disposes all tools from the container.</summary>
     public void ClearAllTools()
     {
+        ClearRemovedToolHistory();
         _suppressDirtyMarking = true;
         try
         {
@@ -400,13 +401,17 @@ public sealed partial class WindowContentContainer
         LogService.Debug(LogCategory.UI, $"DuplicateTool: duplicated tool id='{source.Id}'");
     }
 
-    /// <summary>Starts a fade-out animation for the tool at the given index, then removes it on completion.</summary>
+    /// <summary>
+    /// Starts a fade-out animation for the tool at the given index, then removes it on completion.
+    /// The removal can be undone with <see cref="UndoRemoveTool"/>.
+    /// </summary>
     internal void RemoveTool(int index)
     {
         if (index < 0 || index >= Tools.Count) return;
         var te = Tools[index];
         if (te.PendingRemoval) return; // Already fading out
 
+        RecordRemovedTool(te, index);
         te.PendingRemoval = true;
         Animator.Start($"{te.AnimKey}_alpha", 1f, 0f, 0.10f, Easing.QuadIn);
         // Actual removal happens in Draw() after the animation completes

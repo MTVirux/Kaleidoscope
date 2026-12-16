@@ -125,6 +125,8 @@ public sealed class GilFluxTool : ToolComponent
     private string _filterText = string.Empty;
     private string _ignoredItemsFilter = string.Empty;
     private CancellationTokenSource? _cts;
+    // Incremented by each FetchData call; a fetch only publishes results while it is the newest.
+    private int _fetchGeneration;
 
     // Periodic re-fetch state
     private DateTime _lastApiFetchUtc = DateTime.MinValue;
@@ -213,7 +215,7 @@ public sealed class GilFluxTool : ToolComponent
         _worldSelector = new WorldSelectionWidget(worldData, "gilflux_worlds")
         {
             Mode = (WorldSelectionMode)_settings.Scope,
-            Width = 250f
+            Width = UiScale.Px(250f)
         };
 
         _worldSelector.InitializeFrom(_settings.SelectedRegions, _settings.SelectedDataCenters, _settings.SelectedWorldIds);
@@ -253,14 +255,14 @@ public sealed class GilFluxTool : ToolComponent
     private void DrawControls()
     {
         // Search filter
-        ImGui.SetNextItemWidth(200f);
+        ImGui.SetNextItemWidth(UiScale.Px(200f));
         ImGui.InputTextWithHint("##gilflux_filter", "Filter items...", ref _filterText, 256);
 
         // Item picker (multi-select combo)
         if (_itemPicker != null)
         {
             ImGui.SameLine();
-            _itemPicker.DrawMultiSelect(200f);
+            _itemPicker.DrawMultiSelect(UiScale.Px(200f));
         }
 
         // Crafted-only toggle inline
@@ -610,11 +612,13 @@ public sealed class GilFluxTool : ToolComponent
         // Skip if initial load hasn't completed yet and this is a refresh
         if (isRefresh && !_initialLoadComplete) return;
 
-        // Skip if already in the middle of a fetch
-        if (_isLoading) return;
+        // A periodic refresh never interrupts a fetch. Any other fetch (e.g. after the worlds
+        // changed) replaces the one in progress, which would otherwise finish with the old worlds.
+        if (isRefresh && _isLoading) return;
 
         _cts?.Cancel();
         _cts = new CancellationTokenSource();
+        var generation = Interlocked.Increment(ref _fetchGeneration);
         _isLoading = true;
         _errorMessage = null;
         _currentFetchLocation = null;
@@ -630,6 +634,9 @@ public sealed class GilFluxTool : ToolComponent
             return;
         }
 
+        // A replaced fetch must not write its results or state over the newer one's.
+        bool IsCurrent() => !token.IsCancellationRequested && generation == Volatile.Read(ref _fetchGeneration);
+
         Task.Run(async () =>
         {
             try
@@ -638,13 +645,15 @@ public sealed class GilFluxTool : ToolComponent
 
                 foreach (var location in locationNames)
                 {
-                    if (token.IsCancellationRequested) return;
+                    if (!IsCurrent()) return;
 
                     _currentFetchLocation = isRefresh
                         ? $"Refreshing {location}..."
                         : $"Fetching {location}...";
 
                     var result = await _ffxivmtService.GetGilfluxAsync(location, token);
+                    if (!IsCurrent()) return;
+
                     if (result != null)
                     {
                         newBaseItems.AddRange(result.Items);
@@ -659,6 +668,7 @@ public sealed class GilFluxTool : ToolComponent
                         // Replace base items and rebuild progressively
                         lock (_itemsLock)
                         {
+                            if (!IsCurrent()) return;
                             _baseItems = new List<GilfluxItem>(newBaseItems);
                         }
 
@@ -670,7 +680,7 @@ public sealed class GilFluxTool : ToolComponent
                     }
                 }
 
-                if (token.IsCancellationRequested) return;
+                if (!IsCurrent()) return;
 
                 _lastApiFetchUtc = DateTime.UtcNow;
                 _initialLoadComplete = true;
@@ -680,6 +690,7 @@ public sealed class GilFluxTool : ToolComponent
 
                 lock (_itemsLock)
                 {
+                    if (!IsCurrent()) return;
                     _baseItems = newBaseItems;
                 }
 
@@ -698,15 +709,19 @@ public sealed class GilFluxTool : ToolComponent
             }
             catch (Exception ex)
             {
-                if (!token.IsCancellationRequested)
+                if (IsCurrent())
                 {
                     _errorMessage = $"Error: {ex.Message}";
                 }
             }
             finally
             {
-                _isLoading = false;
-                _currentFetchLocation = null;
+                // Only the newest fetch ends the loading state.
+                if (generation == Volatile.Read(ref _fetchGeneration))
+                {
+                    _isLoading = false;
+                    _currentFetchLocation = null;
+                }
             }
         }, token);
     }

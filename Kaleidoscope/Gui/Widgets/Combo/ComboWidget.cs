@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Kaleidoscope.Gui.Common;
 using ImGui = Dalamud.Bindings.ImGui.ImGui;
 
 namespace Kaleidoscope.Gui.Widgets.Combo;
@@ -255,8 +256,10 @@ public class ComboWidget<TItem, TId>
         
         ImGui.SetNextItemWidth(width);
         
-        var popupWidth = _config.PopupMaxWidth > 0 ? _config.PopupMaxWidth : (width > 0 ? Math.Max(width, 200) : 300);
-        var popupMaxHeight = _config.ListHeight > 0 ? _config.ListHeight + 80 : 400;
+        // Config sizes are pixels at 100% UI scale; width comes from the caller as-is.
+        var scale = UiScale.Factor;
+        var popupWidth = _config.PopupMaxWidth > 0 ? _config.PopupMaxWidth * scale : (width > 0 ? Math.Max(width, 200 * scale) : 300 * scale);
+        var popupMaxHeight = (_config.ListHeight > 0 ? _config.ListHeight + 80 : 400) * scale;
         ImGui.SetNextWindowSizeConstraints(new Vector2(popupWidth, 0), new Vector2(popupWidth, popupMaxHeight));
         
         if (!ImGui.BeginCombo($"##{_config.ComboId}", preview, ImGuiComboFlags.HeightLarge))
@@ -350,9 +353,9 @@ public class ComboWidget<TItem, TId>
     private bool DrawControlsRow()
     {
         var controlsWidth = 0f;
-        if (_config.ShowSortToggle) controlsWidth += 35f;
-        if (_config.ShowGroupingToggle) controlsWidth += 25f;
-        if (_config.MultiSelect && _config.ShowBulkActions) controlsWidth += 80f;
+        if (_config.ShowSortToggle) controlsWidth += UiScale.Px(35f);
+        if (_config.ShowGroupingToggle) controlsWidth += UiScale.Px(25f);
+        if (_config.MultiSelect && _config.ShowBulkActions) controlsWidth += UiScale.Px(80f);
 
         if (_config.ShowSearch)
             DrawSearchInput(controlsWidth);
@@ -692,7 +695,7 @@ public class ComboWidget<TItem, TId>
         // Icon
         if (_config.ShowIcons && _iconRenderer != null)
         {
-            _iconRenderer(item, _config.IconSize);
+            _iconRenderer(item, UiScale.Px(_config.IconSize));
             ImGui.SameLine();
         }
         
@@ -762,7 +765,7 @@ public class ComboWidget<TItem, TId>
     {
         var isFavorite = _state.Favorites.Contains(id);
         var cursorPos = ImGui.GetCursorScreenPos();
-        var hovering = ImGui.IsMouseHoveringRect(cursorPos, cursorPos + _config.StarSize);
+        var hovering = ImGui.IsMouseHoveringRect(cursorPos, cursorPos + UiScale.Px(_config.StarSize));
         
         var color = ComboStyles.GetFavoriteStarColor(isFavorite, hovering);
         

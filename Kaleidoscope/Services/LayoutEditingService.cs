@@ -1,8 +1,8 @@
 using Dalamud.Plugin.Services;
 using Kaleidoscope.Gui.MainWindow;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Converters;
 using OtterGui.Services;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Timers;
 
 namespace Kaleidoscope.Services;
@@ -63,9 +63,18 @@ public sealed class LayoutEditingService : IDisposable, IService
     private System.Timers.Timer? _autoSaveDebounceTimer;
     private const int AutoSaveDebounceMs = 500;
     
-    // Throttle rapid MarkDirty calls during drag/resize (reduces CloneToolList overhead)
+    // Throttle rapid MarkDirty calls during drag/resize (reduces CloneToolList overhead).
+    // A throttled call keeps its state in _pendingTools/_pendingGridSettings, which is applied
+    // before anything reads or persists the working layout, so the last change is never lost.
     private DateTime _lastDirtyMarkTime = DateTime.MinValue;
     private const int DirtyThrottleMs = 100;
+    private List<ToolLayoutState>? _pendingTools;
+    private LayoutGridSettings? _pendingGridSettings;
+    private volatile bool _hasPendingChanges;
+
+    // Unsaved edits restored from the crash-recovery snapshot at startup. They are applied when
+    // their layout is initialized (see InitializeFromPersisted), so the user sees them before saving.
+    private DirtySnapshot? _recoveredSnapshot;
     
     // Phase 6: Tool lookup cache
     private Dictionary<string, ToolLayoutState>? _toolByNameCache;
@@ -109,8 +118,25 @@ public sealed class LayoutEditingService : IDisposable, IService
         get => _workingArrangement;
         set => _workingArrangement = value;
     }
-    public List<ToolLayoutState>? WorkingLayout => _workingLayout;
-    public LayoutGridSettings? WorkingGridSettings => _workingGridSettings;
+    public List<ToolLayoutState>? WorkingLayout
+    {
+        get
+        {
+            ApplyPendingChanges();
+            return _workingLayout;
+        }
+    }
+
+    public LayoutGridSettings? WorkingGridSettings
+    {
+        get
+        {
+            // Read every frame (tool padding), so only the cheap grid half of a throttled change
+            // is applied here; the tool list is cloned when something actually needs it.
+            ApplyPendingGridSettings();
+            return _workingGridSettings;
+        }
+    }
 
     public LayoutEditingService(IPluginLog log, ConfigurationService configService, FilenameService filenameService, IFramework framework)
     {
@@ -170,33 +196,63 @@ public sealed class LayoutEditingService : IDisposable, IService
     /// <summary>
     /// Initializes the working layout from persisted state.
     /// </summary>
-    public void InitializeFromPersisted(string layoutName, LayoutType layoutType, List<ToolLayoutState>? tools, LayoutGridSettings? gridSettings)
+    /// <returns>
+    /// True when unsaved edits recovered after a crash belong to this layout. The working layout
+    /// then holds those edits (and is dirty), and the caller must show them by applying
+    /// <see cref="WorkingLayout"/> and <see cref="WorkingGridSettings"/> to the window.
+    /// </returns>
+    public bool InitializeFromPersisted(string layoutName, LayoutType layoutType, List<ToolLayoutState>? tools, LayoutGridSettings? gridSettings)
     {
-        // Keep restored dirty state only if it belongs to the same layout name AND type.
-        // If the mode is changing (e.g., windowed → fullscreen), discard the stale snapshot
-        // so the correct layout for the new mode is loaded.
-        if (_isDirty && _workingLayout != null)
+        var recovered = _recoveredSnapshot;
+        if (recovered != null && recovered.LayoutName == layoutName && recovered.LayoutType == layoutType)
         {
-            if (_currentLayoutName == layoutName && _currentLayoutType == layoutType)
+            _recoveredSnapshot = null;
+            _currentLayoutName = layoutName;
+            _currentLayoutType = layoutType;
+            lock (_snapshotLock)
             {
-                LogService.Debug(LogCategory.Layout, $"Keeping restored dirty state for '{_currentLayoutName}'");
-                return;
+                ClearPendingChanges();
+                _workingLayout = recovered.Tools ?? (tools != null ? CloneToolList(tools) : new List<ToolLayoutState>());
+                _workingGridSettings = recovered.GridSettings ?? gridSettings?.Clone();
             }
-            
-            // Mode or layout changed — discard the stale dirty snapshot
-            LogService.Debug(LogCategory.Layout, $"Discarding stale dirty state for '{_currentLayoutName}' ({_currentLayoutType}) — switching to '{layoutName}' ({layoutType})");
+            InvalidateToolCache();
+            InvalidateGridCache();
+
+            var wasDirty = _isDirty;
+            _isDirty = true;
+            if (!wasDirty)
+                OnDirtyStateChanged?.Invoke(true);
+
+            LogService.Info(LogCategory.Layout, $"Restored unsaved changes to layout '{layoutName}' from the last session");
+            return true;
+        }
+
+        // Unsaved state belongs to the layout being replaced; callers only get here after it was
+        // saved, discarded, or deliberately overwritten (e.g. "Save layout as").
+        if (_isDirty)
+        {
+            LogService.Debug(LogCategory.Layout, $"Resetting dirty state for '{_currentLayoutName}' ({_currentLayoutType}) — initializing '{layoutName}' ({layoutType})");
             _isDirty = false;
+            _autoSaveDebounceTimer?.Stop();
             ClearDirtySnapshot();
             OnDirtyStateChanged?.Invoke(false);
         }
 
         _currentLayoutName = layoutName;
         _currentLayoutType = layoutType;
-        _workingLayout = tools != null ? CloneToolList(tools) : new List<ToolLayoutState>();
-        _workingGridSettings = gridSettings?.Clone();
-        _isDirty = false;
+        List<ToolLayoutState> working;
+        lock (_snapshotLock)
+        {
+            ClearPendingChanges();
+            working = tools != null ? CloneToolList(tools) : new List<ToolLayoutState>();
+            _workingLayout = working;
+            _workingGridSettings = gridSettings?.Clone();
+        }
+        InvalidateToolCache();
+        InvalidateGridCache();
 
-        LogService.Debug(LogCategory.Layout, $"Initialized from persisted layout '{layoutName}' ({_workingLayout.Count} tools)");
+        LogService.Debug(LogCategory.Layout, $"Initialized from persisted layout '{layoutName}' ({working.Count} tools)");
+        return false;
     }
 
     /// <summary>
@@ -205,26 +261,36 @@ public sealed class LayoutEditingService : IDisposable, IService
     /// </summary>
     public void MarkDirty(List<ToolLayoutState>? currentTools, LayoutGridSettings? currentGridSettings)
     {
-        // Throttle rapid calls (e.g., during drag/resize) to reduce CloneToolList overhead.
-        // The final position on mouse release will always trigger an unthrottled mark
-        // because the time gap after the last drag frame exceeds the threshold.
-        var now = DateTime.UtcNow;
-        if ((now - _lastDirtyMarkTime).TotalMilliseconds < DirtyThrottleMs)
+        // Recovered edits for another layout can't be kept once this one is edited: the
+        // crash-recovery snapshot they came from is about to be overwritten.
+        var recovered = _recoveredSnapshot;
+        if (recovered != null && (recovered.LayoutName != _currentLayoutName || recovered.LayoutType != _currentLayoutType))
         {
-            // Still mark dirty flag so the final save on release captures changes
-            if (!_isDirty)
-            {
-                _isDirty = true;
-                OnDirtyStateChanged?.Invoke(true);
-            }
-            return;
+            LogService.Warning(LogCategory.Layout, $"Dropping unsaved changes to layout '{recovered.LayoutName}' recovered from the last session, because '{_currentLayoutName}' is being edited");
+            _recoveredSnapshot = null;
         }
-        _lastDirtyMarkTime = now;
 
+        // Throttle rapid calls (e.g., during drag/resize) to reduce CloneToolList overhead.
+        // A throttled call still records its state; it is cloned lazily (ApplyPendingChanges)
+        // before the working layout is read, snapshotted or saved, so the final change of a
+        // burst (such as the last keystroke typed into a label) is never dropped.
+        var now = DateTime.UtcNow;
+        var throttled = (now - _lastDirtyMarkTime).TotalMilliseconds < DirtyThrottleMs;
         lock (_snapshotLock)
         {
-            _workingLayout = currentTools != null ? CloneToolList(currentTools) : _workingLayout;
-            _workingGridSettings = currentGridSettings?.Clone() ?? _workingGridSettings;
+            if (throttled)
+            {
+                if (currentTools != null) _pendingTools = currentTools;
+                if (currentGridSettings != null) _pendingGridSettings = currentGridSettings;
+                _hasPendingChanges = _pendingTools != null || _pendingGridSettings != null;
+            }
+            else
+            {
+                _lastDirtyMarkTime = now;
+                ClearPendingChanges();
+                _workingLayout = currentTools != null ? CloneToolList(currentTools) : _workingLayout;
+                _workingGridSettings = currentGridSettings?.Clone() ?? _workingGridSettings;
+            }
         }
 
         // Auto-save if enabled: use debounce to avoid disk I/O on every change
@@ -252,12 +318,61 @@ public sealed class LayoutEditingService : IDisposable, IService
     }
 
     /// <summary>
+    /// Applies the state recorded by throttled <see cref="MarkDirty"/> calls to the working layout.
+    /// </summary>
+    private void ApplyPendingChanges()
+    {
+        if (!_hasPendingChanges) return;
+        lock (_snapshotLock)
+        {
+            ApplyPendingChangesLocked();
+        }
+    }
+
+    /// <summary>Same as <see cref="ApplyPendingChanges"/>; the caller must hold <c>_snapshotLock</c>.</summary>
+    private void ApplyPendingChangesLocked()
+    {
+        if (!_hasPendingChanges) return;
+        if (_pendingTools != null)
+            _workingLayout = CloneToolList(_pendingTools);
+        if (_pendingGridSettings != null)
+            _workingGridSettings = _pendingGridSettings.Clone();
+        ClearPendingChanges();
+        InvalidateToolCache();
+        InvalidateGridCache();
+    }
+
+    /// <summary>Applies only the grid settings of a throttled change (cheap; safe to call every frame).</summary>
+    private void ApplyPendingGridSettings()
+    {
+        if (!_hasPendingChanges) return;
+        lock (_snapshotLock)
+        {
+            if (_pendingGridSettings == null) return;
+            _workingGridSettings = _pendingGridSettings.Clone();
+            _pendingGridSettings = null;
+            _hasPendingChanges = _pendingTools != null;
+            InvalidateGridCache();
+        }
+    }
+
+    /// <summary>Drops throttled state superseded by a newer full update. The caller must hold <c>_snapshotLock</c>.</summary>
+    private void ClearPendingChanges()
+    {
+        _pendingTools = null;
+        _pendingGridSettings = null;
+        _hasPendingChanges = false;
+    }
+
+    /// <summary>
     /// Updates the working layout without marking dirty.
     /// </summary>
     public void UpdateWorkingLayout(List<ToolLayoutState>? tools, LayoutGridSettings? gridSettings)
     {
         lock (_snapshotLock)
         {
+            // Apply throttled state first so a partial update (tools or grid only) keeps the other half.
+            ApplyPendingChangesLocked();
             _workingLayout = tools != null ? CloneToolList(tools) : _workingLayout;
             _workingGridSettings = gridSettings?.Clone() ?? _workingGridSettings;
         }
@@ -278,6 +393,9 @@ public sealed class LayoutEditingService : IDisposable, IService
             LogService.Debug(LogCategory.Layout, "Save called but layout is not dirty");
             return;
         }
+
+        // Include the last throttled change before persisting.
+        ApplyPendingChanges();
 
         try
         {
@@ -347,18 +465,25 @@ public sealed class LayoutEditingService : IDisposable, IService
                 // Reload from persisted
                 var layouts = _configService.Config.Layouts ?? new List<ContentLayoutState>();
                 var persisted = layouts.Find(x => x.Name == _currentLayoutName && x.Type == _currentLayoutType);
-                
-                if (persisted != null)
+
+                lock (_snapshotLock)
                 {
-                    _workingLayout = persisted.Tools != null ? CloneToolList(persisted.Tools) : new List<ToolLayoutState>();
-                    _workingGridSettings = LayoutGridSettings.FromLayoutState(persisted);
+                    ClearPendingChanges();
+                    if (persisted != null)
+                    {
+                        _workingLayout = persisted.Tools != null ? CloneToolList(persisted.Tools) : new List<ToolLayoutState>();
+                        _workingGridSettings = LayoutGridSettings.FromLayoutState(persisted);
+                    }
+                    else
+                    {
+                        _workingLayout = new List<ToolLayoutState>();
+                        _workingGridSettings = new LayoutGridSettings();
+                    }
                 }
-                else
-                {
-                    _workingLayout = new List<ToolLayoutState>();
-                    _workingGridSettings = new LayoutGridSettings();
-                }
-                
+                _autoSaveDebounceTimer?.Stop();
+                InvalidateToolCache();
+                InvalidateGridCache();
+
                 _isDirty = false;
                 ClearDirtySnapshot();
                 
@@ -467,6 +592,7 @@ public sealed class LayoutEditingService : IDisposable, IService
                 () =>
                 {
                     // Save pre-switch state in case applyLayoutAction throws
+                    ApplyPendingChanges();
                     var prevName = _currentLayoutName;
                     var prevType = _currentLayoutType;
                     var prevDirty = _isDirty;
@@ -508,10 +634,12 @@ public sealed class LayoutEditingService : IDisposable, IService
             public LayoutGridSettings? GridSettings { get; set; }
         }
 
-        private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
+        // Same serializer as layouts.json (Newtonsoft). System.Text.Json skips fields, so Vector2/Vector4
+        // values such as tool positions and background colors were lost from the snapshot.
+        private static readonly JsonSerializerSettings SnapshotJsonSettings = new()
         {
-            WriteIndented = true,
-            Converters = { new JsonStringEnumConverter() },
+            Formatting = Formatting.Indented,
+            Converters = { new StringEnumConverter() },
         };
         
         /// <summary>
@@ -546,6 +674,9 @@ public sealed class LayoutEditingService : IDisposable, IService
         {
             try
             {
+                // Callers hold _snapshotLock. Include the last throttled change.
+                ApplyPendingChangesLocked();
+
                 // Clone the working layout so we serialize a stable copy, not the live reference
                 // that could be mutated by the main thread concurrently.
                 var toolsCopy = _workingLayout != null ? CloneToolList(_workingLayout) : null;
@@ -558,7 +689,7 @@ public sealed class LayoutEditingService : IDisposable, IService
                     GridSettings = gridCopy
                 };
                 
-                var json = JsonSerializer.Serialize(snapshot, SnapshotJsonOptions);
+                var json = JsonConvert.SerializeObject(snapshot, SnapshotJsonSettings);
                 var tempPath = DirtySnapshotPath + ".tmp";
                 File.WriteAllText(tempPath, json);
                 File.Move(tempPath, DirtySnapshotPath, overwrite: true);
@@ -598,7 +729,7 @@ public sealed class LayoutEditingService : IDisposable, IService
                     return;
                 
                 var json = File.ReadAllText(DirtySnapshotPath);
-                var snapshot = JsonSerializer.Deserialize<DirtySnapshot>(json, SnapshotJsonOptions);
+                var snapshot = JsonConvert.DeserializeObject<DirtySnapshot>(json, SnapshotJsonSettings);
                 
                 if (snapshot != null && !string.IsNullOrWhiteSpace(snapshot.LayoutName))
                 {
@@ -614,13 +745,11 @@ public sealed class LayoutEditingService : IDisposable, IService
                         return;
                     }
                     
-                    _currentLayoutName = snapshot.LayoutName;
-                    _currentLayoutType = snapshot.LayoutType;
-                    _workingLayout = snapshot.Tools;
-                    _workingGridSettings = snapshot.GridSettings;
-                    _isDirty = true;
-                    
-                    LogService.Info(LogCategory.Layout, $"LayoutEditingService: Restored dirty snapshot for layout '{_currentLayoutName}'");
+                    // Held until that layout is initialized (InitializeFromPersisted), so the edits
+                    // are applied to the window and visible, not only to the data Save would write.
+                    _recoveredSnapshot = snapshot;
+
+                    LogService.Info(LogCategory.Layout, $"LayoutEditingService: Found unsaved changes to layout '{snapshot.LayoutName}' from the last session");
                 }
             }
             catch (Exception ex)
@@ -672,6 +801,7 @@ public sealed class LayoutEditingService : IDisposable, IService
         
         private void EnsureToolCacheValid()
         {
+            ApplyPendingChanges();
             if (_toolCacheValid && _toolByNameCache != null)
                 return;
             
@@ -700,6 +830,7 @@ public sealed class LayoutEditingService : IDisposable, IService
         /// </summary>
         public (int Columns, int Rows) GetEffectiveGridDimensions(float aspectWidth = 16f, float aspectHeight = 9f)
         {
+            ApplyPendingGridSettings();
             if (_cachedGridDimensions.HasValue && 
                 _cachedGridDimensions.Value.AspectWidth == aspectWidth &&
                 _cachedGridDimensions.Value.AspectHeight == aspectHeight)

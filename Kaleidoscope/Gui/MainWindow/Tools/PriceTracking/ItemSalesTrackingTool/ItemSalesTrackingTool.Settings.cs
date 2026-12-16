@@ -1,4 +1,5 @@
 using Dalamud.Bindings.ImGui;
+using Kaleidoscope.Gui.Common;
 using Kaleidoscope.Gui.Widgets;
 using Kaleidoscope.Models;
 using Kaleidoscope.Gui.Widgets.Common;
@@ -81,7 +82,7 @@ public sealed partial class ItemSalesTrackingTool
         EnsureWorldSelectionWidgetInitialized(worldData);
         
         // Use wider width for settings panel
-        _worldSelectionWidget!.Width = 280f;
+        _worldSelectionWidget!.Width = UiScale.Px(280f);
 
         if (_worldSelectionWidget.Draw("Market Scope##SalesTrackingScope"))
         {

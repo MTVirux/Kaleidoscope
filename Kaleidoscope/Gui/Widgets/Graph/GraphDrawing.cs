@@ -115,17 +115,23 @@ public static class GraphDrawing
         // Background box - clipped to plot area
         var bgPadding = 3f;
         drawList.PushClipRect(plotPos, new Vector2(plotPos.X + plotSize.X, plotPos.Y + plotSize.Y), true);
-        drawList.AddRectFilled(
-            new Vector2(labelPos.X - bgPadding, labelPos.Y - bgPadding),
-            new Vector2(labelPos.X + labelSize.X + bgPadding, labelPos.Y + labelSize.Y + bgPadding),
-            ImGui.GetColorU32(colors.TooltipBackground), 2f);
-        drawList.AddRect(
-            new Vector2(labelPos.X - bgPadding, labelPos.Y - bgPadding),
-            new Vector2(labelPos.X + labelSize.X + bgPadding, labelPos.Y + labelSize.Y + bgPadding),
-            ImGui.GetColorU32(colors.TooltipBorder), 2f);
-        
-        drawList.AddText(labelPos, ImGui.GetColorU32(colors.TextPrimary), valueLabel);
-        drawList.PopClipRect();
+        try
+        {
+            drawList.AddRectFilled(
+                new Vector2(labelPos.X - bgPadding, labelPos.Y - bgPadding),
+                new Vector2(labelPos.X + labelSize.X + bgPadding, labelPos.Y + labelSize.Y + bgPadding),
+                ImGui.GetColorU32(colors.TooltipBackground), 2f);
+            drawList.AddRect(
+                new Vector2(labelPos.X - bgPadding, labelPos.Y - bgPadding),
+                new Vector2(labelPos.X + labelSize.X + bgPadding, labelPos.Y + labelSize.Y + bgPadding),
+                ImGui.GetColorU32(colors.TooltipBorder), 2f);
+
+            drawList.AddText(labelPos, ImGui.GetColorU32(colors.TextPrimary), valueLabel);
+        }
+        finally
+        {
+            drawList.PopClipRect();
+        }
     }
     
     #endregion
@@ -177,9 +183,15 @@ public static class GraphDrawing
             
             // Clip to plot area so label goes under the axis
             drawList.PushClipRect(plotPos, new Vector2(plotPos.X + plotSize.X, plotPos.Y + plotSize.Y), true);
-            drawList.AddRectFilled(bgMin, bgMax, ImGui.GetColorU32(new Vector4(color.X, color.Y, color.Z, 0.85f)), 2f);
-            drawList.AddText(labelPos, ImGui.GetColorU32(new Vector4(0.1f, 0.1f, 0.1f, 1f)), label);
-            drawList.PopClipRect();
+            try
+            {
+                drawList.AddRectFilled(bgMin, bgMax, ImGui.GetColorU32(new Vector4(color.X, color.Y, color.Z, 0.85f)), 2f);
+                drawList.AddText(labelPos, ImGui.GetColorU32(new Vector4(0.1f, 0.1f, 0.1f, 1f)), label);
+            }
+            finally
+            {
+                drawList.PopClipRect();
+            }
         }
     }
     

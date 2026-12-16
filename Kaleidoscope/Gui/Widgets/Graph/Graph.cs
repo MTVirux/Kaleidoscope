@@ -363,6 +363,9 @@ public class GraphRenderer : IDisposable
     /// </summary>
     private unsafe void DrawGraph(PreparedGraphData data)
     {
+        // ImPlot requires EndPlot after a successful BeginPlot and balanced style pushes,
+        // even when drawing throws; otherwise the next frame asserts or the style leaks.
+        var stylePushed = false;
         try
         {
             var avail = ImGui.GetContentRegionAvail();
@@ -383,27 +386,37 @@ public class GraphRenderer : IDisposable
             
             // Apply styling
             ChartColors.PushChartStyle(_config.Style);
-            
+            stylePushed = true;
+
             // Set axis limits
             var plotCondition = _config.AutoScrollEnabled ? ImPlotCond.Always : ImPlotCond.Once;
             ImPlot.SetNextAxesLimits(data.XMin, data.XMax, data.YMin, data.YMax, plotCondition);
 
             var plotId = data.HasMultipleSeries ? _plotIdMulti : _plotIdSingle;
-            
+
             if (ImPlot.BeginPlot(plotId, plotSize, plotFlags))
             {
-                SetupPlotAxes(data);
-                DrawSeriesLayer(data);
-                DrawOverlays(data);
-
-                ImPlot.EndPlot();
+                try
+                {
+                    SetupPlotAxes(data);
+                    DrawSeriesLayer(data);
+                    DrawOverlays(data);
+                }
+                finally
+                {
+                    ImPlot.EndPlot();
+                }
             }
-
-            ChartColors.PopChartStyle();
         }
         catch (Exception ex)
         {
             ImGui.TextUnformatted($"Error rendering graph: {ex.Message}");
+            global::Kaleidoscope.Services.LogService.Debug(LogCategory.UI, $"[Graph] Render error: {ex}");
+        }
+        finally
+        {
+            if (stylePushed)
+                ChartColors.PopChartStyle();
         }
     }
 
@@ -881,8 +894,14 @@ public class GraphRenderer : IDisposable
     private void DrawNoDataMessage()
     {
         ImGui.PushStyleColor(ImGuiCol.Text, _config.Style.Colors.TextSecondary);
-        ImGui.TextUnformatted(_config.NoDataText);
-        ImGui.PopStyleColor();
+        try
+        {
+            ImGui.TextUnformatted(_config.NoDataText);
+        }
+        finally
+        {
+            ImGui.PopStyleColor();
+        }
     }
     
     #endregion

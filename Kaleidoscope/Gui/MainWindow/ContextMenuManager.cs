@@ -109,7 +109,9 @@ internal sealed class ContextMenuManager
         Action<ToolComponent> addToolInstance,
         LayoutGridSettings gridSettings,
         DialogManager dialogManager,
-        Action<LayoutArrangement>? applyArrangement = null)
+        Action<LayoutArrangement>? applyArrangement = null,
+        string? lastRemovedToolTitle = null,
+        Action? undoRemoveTool = null)
     {
         // Keep popup open even if temp edit mode keys are released
         if (!ctx.EditMode && !ImGui.IsPopupOpen("content_context_menu")) return;
@@ -118,6 +120,9 @@ internal sealed class ContextMenuManager
 
         try
         {
+            if (DrawUndoRemoveMenuItem(lastRemovedToolTitle, undoRemoveTool))
+                ImGui.Separator();
+
             if (ImGui.BeginMenu("Add tool"))
             {
                 var rootNode = new MenuNode();
@@ -195,7 +200,7 @@ internal sealed class ContextMenuManager
                 _newLayoutPopupOpen = true;
             }
 
-            if (ImGui.MenuItem("Save layout as.."))
+            if (ImGui.MenuItem("Save layout as..."))
             {
                 _layoutNameBuffer = "";
                 _saveLayoutPopupOpen = true;
@@ -265,11 +270,14 @@ internal sealed class ContextMenuManager
             {
                 ImGui.TextUnformatted("Enter a name for this layout:");
                 ImGui.InputText("##layoutname", ref _layoutNameBuffer, ConfigStatic.TextInputBufferSize);
+                if (LayoutNameExists(host, _layoutNameBuffer))
+                    ImGui.TextColored(UiColors.Warning, "A layout with this name exists and will be overwritten.");
                 if (ImGui.Button("Save"))
                 {
                     if (!string.IsNullOrWhiteSpace(_layoutNameBuffer))
                     {
-                        try { host.SaveLayout(_layoutNameBuffer, null!); }
+                        // null = save what is currently shown, including unsaved edits
+                        try { host.SaveLayout(_layoutNameBuffer, null); }
                         catch (Exception ex) { LogService.Error(LogCategory.UI, $"Failed to save layout '{_layoutNameBuffer}'", ex); }
                         ImGui.CloseCurrentPopup();
                         _saveLayoutPopupOpen = false;
@@ -300,18 +308,23 @@ internal sealed class ContextMenuManager
             {
                 ImGui.TextUnformatted("Enter a name for the new layout:");
                 ImGui.InputText("##newlayoutname", ref _newLayoutNameBuffer, ConfigStatic.TextInputBufferSize);
+                var nameTaken = LayoutNameExists(host, _newLayoutNameBuffer);
+                if (nameTaken)
+                    ImGui.TextColored(UiColors.Warning, "A layout with this name already exists.");
+                if (nameTaken) ImGui.BeginDisabled();
                 if (ImGui.Button("Create"))
                 {
                     if (!string.IsNullOrWhiteSpace(_newLayoutNameBuffer))
                     {
+                        // Creates the empty layout and switches the window to it
+                        // (asking about unsaved changes to the current layout first).
                         try { host.SaveLayout(_newLayoutNameBuffer, new List<ToolLayoutState>()); }
                         catch (Exception ex) { LogService.Error(LogCategory.UI, $"Failed to create layout '{_newLayoutNameBuffer}'", ex); }
-                        try { host.LoadLayout(_newLayoutNameBuffer); }
-                        catch (Exception ex) { LogService.Error(LogCategory.UI, $"Failed to load new layout '{_newLayoutNameBuffer}'", ex); }
                         ImGui.CloseCurrentPopup();
                         _newLayoutPopupOpen = false;
                     }
                 }
+                if (nameTaken) ImGui.EndDisabled();
                 ImGui.SameLine();
                 if (ImGui.Button("Cancel"))
                 {
@@ -337,7 +350,9 @@ internal sealed class ContextMenuManager
         DialogManager dialogManager,
         Action<ToolComponent> duplicateTool,
         Action markDirty,
-        Action<int> removeTool)
+        Action<int> removeTool,
+        string? lastRemovedToolTitle = null,
+        Action? undoRemoveTool = null)
     {
         if (!ImGui.BeginPopup("tool_context_menu")) return;
 
@@ -418,7 +433,7 @@ internal sealed class ContextMenuManager
                 if (ImGui.MenuItem("Rename..."))
                 {
                     ImGui.CloseCurrentPopup();
-                    dialogManager.OpenRenameModal(_contextToolIndex, t.CustomTitle ?? t.Title ?? "");
+                    dialogManager.OpenRenameModal(t, t.CustomTitle ?? t.Title ?? "");
                 }
 
                 // Duplicate option
@@ -457,7 +472,7 @@ internal sealed class ContextMenuManager
                 if (t.HasSettings && ImGui.MenuItem("Settings..."))
                 {
                     ImGui.CloseCurrentPopup();
-                    dialogManager.OpenToolSettings(_contextToolIndex);
+                    dialogManager.OpenToolSettings(t);
                 }
 
                 // Save as Preset (for Data tools)
@@ -466,7 +481,7 @@ internal sealed class ContextMenuManager
                     if (ImGui.MenuItem($"Save {t.ToolName} Preset"))
                     {
                         ImGui.CloseCurrentPopup();
-                        dialogManager.OpenSavePreset(_contextToolIndex);
+                        dialogManager.OpenSavePreset(t);
                     }
                 }
 
@@ -477,6 +492,7 @@ internal sealed class ContextMenuManager
                     catch (Exception ex) { LogService.Error(LogCategory.UI, "Failed to remove component", ex); }
                     ImGui.CloseCurrentPopup();
                 }
+                DrawUndoRemoveMenuItem(lastRemovedToolTitle, undoRemoveTool);
                 ImGui.Separator();
                 if (ImGui.Button("Close")) ImGui.CloseCurrentPopup();
             }
@@ -490,6 +506,36 @@ internal sealed class ContextMenuManager
     }
 
     // ── Private Helpers ─────────────────────────────────────────────────
+
+    /// <summary>Draws "Undo remove" when a removed tool can be restored. Returns true if drawn.</summary>
+    private static bool DrawUndoRemoveMenuItem(string? lastRemovedToolTitle, Action? undoRemoveTool)
+    {
+        if (lastRemovedToolTitle == null || undoRemoveTool == null)
+            return false;
+
+        if (ImGui.MenuItem($"Undo remove \"{lastRemovedToolTitle}\"", "Ctrl+Z"))
+        {
+            try { undoRemoveTool(); }
+            catch (Exception ex) { LogService.Error(LogCategory.UI, "Failed to undo tool removal", ex); }
+            ImGui.CloseCurrentPopup();
+        }
+        return true;
+    }
+
+    /// <summary>Whether a layout of the current mode already uses this name.</summary>
+    private static bool LayoutNameExists(ILayoutHost host, string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        try
+        {
+            var trimmed = name.Trim();
+            return host.GetAvailableLayoutNames().Any(n => string.Equals(n, trimmed, StringComparison.Ordinal));
+        }
+        catch
+        {
+            return false;
+        }
+    }
 
     private void DrawMenuNode(
         MenuNode node, DrawContext ctx, LayoutGridSettings gridSettings,

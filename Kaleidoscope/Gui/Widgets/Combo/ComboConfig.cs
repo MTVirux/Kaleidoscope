@@ -94,17 +94,17 @@ public class ComboConfig
     public bool ShowInvertBulkAction { get; init; } = true;
     
     /// <summary>
-    /// Height of the item list in pixels. 0 = auto.
+    /// Height of the item list in pixels at 100% UI scale (scaled with Dalamud's UI scale). 0 = auto.
     /// </summary>
     public float ListHeight { get; init; } = 300f;
     
     /// <summary>
-    /// Size of item icons in pixels.
+    /// Size of item icons in pixels at 100% UI scale.
     /// </summary>
     public Vector2 IconSize { get; init; } = new(20, 20);
     
     /// <summary>
-    /// Size of favorite star icons in pixels.
+    /// Size of favorite star icons in pixels at 100% UI scale.
     /// </summary>
     public Vector2 StarSize { get; init; } = new(16, 16);
     

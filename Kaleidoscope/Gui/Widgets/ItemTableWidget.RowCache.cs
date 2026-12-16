@@ -87,8 +87,11 @@ public sealed partial class ItemTableWidget
         }
         else
         {
-            // User cleared all sort columns (SortTristate)
+            // User cleared all sort columns (third header click with SortTristate).
+            // Clear the legacy primary sort too, or GetActiveSortColumns would fall back to it
+            // and the table would stay sorted by the same column.
             settings.SortColumns = new List<SortColumnEntry>();
+            settings.SortColumnIndex = -1;
             _onSettingsChanged?.Invoke();
         }
         sortSpecs.SpecsDirty = false;
@@ -128,8 +131,9 @@ public sealed partial class ItemTableWidget
             visibleRows = sortedRows.Where(r => !settings.HiddenCharacters.Contains(r.CharacterId)).ToList();
         }
 
-        // Apply grouping if not in Character mode
+        // Apply grouping if not in Character mode, then sort the groups by the same columns
         var groupedRows = ApplyGrouping(visibleRows, columns, settings.GroupingMode);
+        groupedRows = SortGroupedRows(groupedRows, columns, displayColumns, hideCharColumn, settings);
 
         // Build display rows (handles merged rows)
         var finalDisplayRows = BuildDisplayRows(groupedRows, settings, columns);

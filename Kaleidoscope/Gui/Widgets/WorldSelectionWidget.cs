@@ -48,11 +48,22 @@ public sealed class WorldSelectionWidget
     /// <summary>Selected world IDs.</summary>
     public HashSet<int> SelectedWorldIds { get; } = new();
 
-    /// <summary>Width of the dropdown button.</summary>
-    public float Width { get; set; } = 250f;
+    private float? _width;
+    private float? _maxPopupHeight;
 
-    /// <summary>Maximum height of the popup content.</summary>
-    public float MaxPopupHeight { get; set; } = 300f;
+    /// <summary>Width of the dropdown button in pixels (default: 250 at 100% UI scale).</summary>
+    public float Width
+    {
+        get => _width ?? UiScale.Px(250f);
+        set => _width = value;
+    }
+
+    /// <summary>Maximum height of the popup content in pixels (default: 300 at 100% UI scale).</summary>
+    public float MaxPopupHeight
+    {
+        get => _maxPopupHeight ?? UiScale.Px(300f);
+        set => _maxPopupHeight = value;
+    }
 
     /// <summary>Raised when the selection changes.</summary>
     public event Action? SelectionChanged;
@@ -159,6 +170,7 @@ public sealed class WorldSelectionWidget
         ImGui.TextDisabled("Selection Mode:");
         ImGui.SameLine();
 
+        var previous = Mode;
         var mode = (int)Mode;
         if (ImGui.RadioButton($"Worlds##{_id}_mode", ref mode, (int)WorldSelectionMode.Worlds))
         {
@@ -174,6 +186,10 @@ public sealed class WorldSelectionWidget
         {
             Mode = WorldSelectionMode.Regions;
         }
+
+        // The mode decides which selections apply, so switching it is a change callers must save.
+        if (Mode != previous)
+            changed = true;
     }
 
     private bool DrawRegionSelection()

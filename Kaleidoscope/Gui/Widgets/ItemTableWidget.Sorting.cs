@@ -71,15 +71,55 @@ public sealed partial class ItemTableWidget
             return rows.ToList(); // Preserve order from caller (already sorted by config)
 
         // Sort specs from the table header are stored in settings by SyncSortSpecs each frame.
-        // Build sort columns list (prefer SortColumns, fall back to legacy fields)
-        var sortColumns = settings.SortColumns.Count > 0
-            ? settings.SortColumns
-            : new List<SortColumnEntry> { new() { ColumnIndex = settings.SortColumnIndex, Ascending = settings.SortAscending } };
-        
+        return SortRows(rows, GetActiveSortColumns(settings), columns, displayColumns, hideCharColumn);
+    }
+
+    /// <summary>
+    /// The sort columns to apply: <see cref="IItemTableWidgetSettings.SortColumns"/>, else the legacy
+    /// single-column fields; empty when the user cleared the sort.
+    /// </summary>
+    private static IReadOnlyList<SortColumnEntry> GetActiveSortColumns(IItemTableWidgetSettings settings)
+    {
+        if (settings.SortColumns.Count > 0)
+            return settings.SortColumns;
+        if (settings.SortColumnIndex < 0)
+            return Array.Empty<SortColumnEntry>();
+        return new List<SortColumnEntry> { new() { ColumnIndex = settings.SortColumnIndex, Ascending = settings.SortAscending } };
+    }
+
+    /// <summary>
+    /// Sorts grouped rows (World/Data Center/Region/All) by the current sort columns.
+    /// Grouping builds new aggregate rows ordered by group name, which used to discard the
+    /// user's sort; the character column sorts by group name here.
+    /// </summary>
+    private static List<ItemTableCharacterRow> SortGroupedRows(
+        List<ItemTableCharacterRow> groupedRows,
+        IReadOnlyList<ItemColumnConfig> columns,
+        IReadOnlyList<DisplayColumn> displayColumns,
+        bool hideCharColumn,
+        IItemTableWidgetSettings settings)
+    {
+        if (!settings.Sortable || settings.GroupingMode == TableGroupingMode.Character || groupedRows.Count < 2)
+            return groupedRows;
+
+        return SortRows(groupedRows, GetActiveSortColumns(settings), columns, displayColumns, hideCharColumn);
+    }
+
+    /// <summary>
+    /// Sorts rows by the given columns (left-to-right priority). Sorting by the character column
+    /// keeps the order the rows came in (reversed when descending).
+    /// </summary>
+    private static List<ItemTableCharacterRow> SortRows(
+        IReadOnlyList<ItemTableCharacterRow> rows,
+        IReadOnlyList<SortColumnEntry> sortColumns,
+        IReadOnlyList<ItemColumnConfig> columns,
+        IReadOnlyList<DisplayColumn> displayColumns,
+        bool hideCharColumn)
+    {
         // If no sort columns at all, preserve caller order
         if (sortColumns.Count == 0)
             return rows.ToList();
-        
+
         // Build input-order index map so character column sorts preserve caller order (AR/config ordering)
         var inputOrder = new Dictionary<ItemTableCharacterRow, int>(rows.Count);
         for (int i = 0; i < rows.Count; i++)

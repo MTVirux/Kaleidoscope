@@ -97,7 +97,7 @@ public sealed partial class TopInventoryValueTool
     {
         // Item picker for adding exclusions
         ImGui.TextDisabled("Add item to exclude:");
-        if (_itemCombo.Draw(250))
+        if (_itemCombo.Draw(UiScale.Px(250f)))
         {
             if (_itemCombo.SelectedItemId > 0)
             {

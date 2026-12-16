@@ -160,10 +160,34 @@ public sealed class MainWindow : Window, IService, IDisposable, ILayoutHost
 
     #region ILayoutHost Implementation
 
-    void ILayoutHost.SaveLayout(string name, List<ToolLayoutState> tools)
+    void ILayoutHost.SaveLayout(string name, List<ToolLayoutState>? tools)
     {
         if (string.IsNullOrWhiteSpace(name)) return;
+        name = name.Trim();
 
+        if (tools == null)
+        {
+            // "Save layout as": store what is on screen (including unsaved edits) under the new name.
+            var current = _contentContainer?.ExportLayout() ?? new List<ToolLayoutState>();
+            StoreLayoutAndMakeActive(name, current, showInWindow: false);
+            return;
+        }
+
+        // A given tool list (e.g. an empty one for "New layout") replaces what is on screen,
+        // so unsaved edits to the current layout get the usual Save/Discard/Cancel prompt.
+        var newTools = tools;
+        _layoutEditingService.TryPerformDestructiveAction(
+            $"create layout '{name}'",
+            () => StoreLayoutAndMakeActive(name, newTools, showInWindow: true));
+    }
+
+    /// <summary>
+    /// Persists <paramref name="tools"/> as the layout <paramref name="name"/> for the current mode,
+    /// makes it the active layout and starts editing it.
+    /// </summary>
+    /// <param name="showInWindow">Apply the stored tools to the window (they differ from what is shown).</param>
+    private void StoreLayoutAndMakeActive(string name, List<ToolLayoutState> tools, bool showInWindow)
+    {
         var targetType = _fullscreenController.IsFullscreenMode ? LayoutType.Fullscreen : LayoutType.Windowed;
         var layouts = Config.Layouts ??= new List<ContentLayoutState>();
         var existing = layouts.Find(x => x.Name == name && x.Type == targetType);
@@ -172,23 +196,39 @@ public sealed class MainWindow : Window, IService, IDisposable, ILayoutHost
             existing = new ContentLayoutState { Name = name, Type = targetType };
             layouts.Add(existing);
         }
-        existing.Tools = tools ?? new List<ToolLayoutState>();
+        existing.Tools = tools.Select(t => t.Clone()).ToList();
 
         _contentContainer?.GridSettings?.ApplyToLayoutState(existing);
 
-        // Preserve the current auto-layout arrangement from the container
+        // Preserve the current auto-layout arrangement; a new tool list starts in manual mode.
         if (_contentContainer != null)
-            existing.Arrangement = _contentContainer.CurrentArrangement;
+            existing.Arrangement = showInWindow ? LayoutArrangement.Grid : _contentContainer.CurrentArrangement;
 
-        if (_fullscreenController.IsFullscreenMode)
-            Config.ActiveFullscreenLayoutName = name;
-        else
+        // Like a regular save, windowed layouts remember the window position/size.
+        if (targetType == LayoutType.Windowed)
+        {
+            existing.WindowedPos = Config.MainWindowPos;
+            existing.WindowedSize = Config.MainWindowSize;
             Config.ActiveWindowedLayoutName = name;
+        }
+        else
+        {
+            Config.ActiveFullscreenLayoutName = name;
+        }
 
         _configService.Save();
         _configService.SaveLayouts();
 
-        _layoutEditingService.InitializeFromPersisted(name, targetType, tools, _contentContainer?.GridSettings);
+        if (showInWindow && _contentContainer != null)
+        {
+            _contentContainer.SetGridSettingsFromLayout(existing);
+            if (existing.Tools.Count > 0)
+                _contentContainer.ApplyLayout(existing.Tools);
+            else
+                _contentContainer.ClearAllTools();
+        }
+
+        _layoutEditingService.InitializeFromPersisted(name, targetType, existing.Tools, _contentContainer?.GridSettings);
         UpdateWindowTitle();
 
         _log.Information($"Saved {targetType} layout '{name}' ({existing.Tools.Count} tools)");
@@ -530,11 +570,16 @@ public sealed class MainWindow : Window, IService, IDisposable, ILayoutHost
                 Config.ActiveWindowedLayoutName = layout.Name;
 
             // Initialize the layout editing service with the loaded layout
-            _layoutEditingService.InitializeFromPersisted(
+            var recoveredEdits = _layoutEditingService.InitializeFromPersisted(
                 layout.Name,
                 LayoutType.Windowed,
                 layout.Tools,
                 _contentContainer?.GridSettings);
+
+            // Unsaved edits recovered after a crash: show them, so what Save writes is what the user sees.
+            if (recoveredEdits)
+                _contentContainer?.ShowRecoveredLayout(_layoutEditingService.WorkingLayout, _layoutEditingService.WorkingGridSettings);
+
             UpdateWindowTitle();
         }
         else

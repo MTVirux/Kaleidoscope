@@ -327,7 +327,7 @@ public sealed class ItemsCategory : IConfigCategory
                 _trackComboInitialized = true;
             }
             
-            _trackItemCombo.DrawMultiSelect(400);
+            _trackItemCombo.DrawMultiSelect(UiScale.Px(400f));
         }
         else
         {
@@ -625,7 +625,7 @@ public sealed class ItemsCategory : IConfigCategory
         
         if (_itemCombo != null)
         {
-            if (_itemCombo.Draw(300))
+            if (_itemCombo.Draw(UiScale.Px(300f)))
             {
                 // Item selected - add it with a default white color
                 if (_itemCombo.SelectedItemId > 0)

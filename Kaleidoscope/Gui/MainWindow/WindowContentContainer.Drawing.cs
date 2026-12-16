@@ -89,7 +89,8 @@ public sealed partial class WindowContentContainer
         ContextMenus.HandleRightClick(ctx, Tools);
 
         // ── 6. Content Context Menu ─────────────────────────────────────
-        ContextMenus.DrawContentContextMenu(ctx, Host!, ToolRegistry, AddToolInstance, _currentGridSettings, Dialogs, ApplyArrangement);
+        ContextMenus.DrawContentContextMenu(ctx, Host!, ToolRegistry, AddToolInstance, _currentGridSettings, Dialogs, ApplyArrangement,
+            LastRemovedToolTitle, () => UndoRemoveTool());
 
         // ── 7. Layout Modals ────────────────────────────────────────────
         ContextMenus.DrawLayoutModals(ctx, editMode, Host!, Dialogs);
@@ -134,8 +135,13 @@ public sealed partial class WindowContentContainer
         // ── 13. Update Global Interaction State ─────────────────────────
         if (Host != null) Interactions.UpdateGlobalState(Tools, Host);
 
+        // ── 13b. Undo Tool Removal (Ctrl+Z, toast) ──────────────────────
+        HandleUndoShortcut();
+        DrawUndoToast(ctx);
+
         // ── 14. Tool Context Menu ───────────────────────────────────────
-        ContextMenus.DrawToolContextMenu(ctx, Tools, Host!, Dialogs, DuplicateTool, MarkLayoutDirty, RemoveTool);
+        ContextMenus.DrawToolContextMenu(ctx, Tools, Host!, Dialogs, DuplicateTool, MarkLayoutDirty, RemoveTool,
+            LastRemovedToolTitle, () => UndoRemoveTool());
 
         // ── 15. Tool Settings / Rename / Preset Dialogs ─────────────────
         if (Host != null) Dialogs.DrawToolSettingsWindow(Tools, Host);

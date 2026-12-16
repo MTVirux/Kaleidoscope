@@ -210,61 +210,65 @@ public static class GraphValueLabels
 
         // Clip drawing to the plot area
         drawList.PushClipRect(plotPos, new Vector2(plotPos.X + plotSize.X, plotPos.Y + plotSize.Y), true);
-        
-        // First pass: draw all connecting lines (underneath labels)
-        foreach (var (label, labelX, labelY) in sortedForDrawing)
+        try
         {
-            var thisLabelHeight = label.LabelSize.Y + padding * 2;
-            var labelWidth = label.LabelSize.X + padding * 2;
-            
-            var labelPos = new Vector2(labelX, labelY - thisLabelHeight / 2);
-            var bgMin = labelPos;
-            
-            // Draw connecting line from data point to label
-            var lineColor = ImGui.GetColorU32(new Vector4(label.Color.X, label.Color.Y, label.Color.Z, style.ValueLabelLineAlpha));
-            var lineStart = label.DataPoint;
-            var lineEnd = new Vector2(bgMin.X, labelY);
-            
-            // Only draw line if there's meaningful distance
-            if (lineEnd.X - lineStart.X > 4f || Math.Abs(labelY - label.OriginalY) > 2f)
+            // First pass: draw all connecting lines (underneath labels)
+            foreach (var (label, labelX, labelY) in sortedForDrawing)
             {
-                drawList.AddLine(lineStart, lineEnd, lineColor, style.ValueLabelLineThickness);
+                var thisLabelHeight = label.LabelSize.Y + padding * 2;
+                var labelWidth = label.LabelSize.X + padding * 2;
+            
+                var labelPos = new Vector2(labelX, labelY - thisLabelHeight / 2);
+                var bgMin = labelPos;
+            
+                // Draw connecting line from data point to label
+                var lineColor = ImGui.GetColorU32(new Vector4(label.Color.X, label.Color.Y, label.Color.Z, style.ValueLabelLineAlpha));
+                var lineStart = label.DataPoint;
+                var lineEnd = new Vector2(bgMin.X, labelY);
+            
+                // Only draw line if there's meaningful distance
+                if (lineEnd.X - lineStart.X > 4f || Math.Abs(labelY - label.OriginalY) > 2f)
+                {
+                    drawList.AddLine(lineStart, lineEnd, lineColor, style.ValueLabelLineThickness);
+                }
+            }
+        
+            // Second pass: draw all label boxes (on top of lines)
+            foreach (var (label, labelX, labelY) in sortedForDrawing)
+            {
+                var thisLabelHeight = label.LabelSize.Y + padding * 2;
+                var labelWidth = label.LabelSize.X + padding * 2;
+            
+                var labelPos = new Vector2(labelX, labelY - thisLabelHeight / 2);
+                var bgMin = labelPos;
+                var bgMax = new Vector2(labelPos.X + labelWidth, labelPos.Y + thisLabelHeight);
+            
+                // Background with series-tinted color
+                var bgColor = new Vector4(
+                    label.Color.X * 0.15f + 0.05f,
+                    label.Color.Y * 0.15f + 0.05f,
+                    label.Color.Z * 0.15f + 0.05f,
+                    style.ValueLabelBackgroundAlpha
+                );
+                drawList.AddRectFilled(bgMin, bgMax, ImGui.GetColorU32(bgColor), style.ValueLabelRounding);
+            
+                // Border in series color
+                var borderColor = new Vector4(label.Color.X, label.Color.Y, label.Color.Z, style.ValueLabelBorderAlpha);
+                drawList.AddRect(bgMin, bgMax, ImGui.GetColorU32(borderColor), style.ValueLabelRounding, 0, style.ValueLabelBorderThickness);
+            
+                // Text in series color
+                var textColor = new Vector4(label.Color.X, label.Color.Y, label.Color.Z, 1f);
+                var textPos = new Vector2(labelPos.X + padding, labelPos.Y + padding);
+                drawList.AddText(textPos, ImGui.GetColorU32(textColor), label.Text);
+            
+                // Collect bounds for hover detection
+                labelBounds.Add(new ValueLabelBounds(label.SeriesName, label.Value, label.Color, bgMin, bgMax));
             }
         }
-        
-        // Second pass: draw all label boxes (on top of lines)
-        foreach (var (label, labelX, labelY) in sortedForDrawing)
+        finally
         {
-            var thisLabelHeight = label.LabelSize.Y + padding * 2;
-            var labelWidth = label.LabelSize.X + padding * 2;
-            
-            var labelPos = new Vector2(labelX, labelY - thisLabelHeight / 2);
-            var bgMin = labelPos;
-            var bgMax = new Vector2(labelPos.X + labelWidth, labelPos.Y + thisLabelHeight);
-            
-            // Background with series-tinted color
-            var bgColor = new Vector4(
-                label.Color.X * 0.15f + 0.05f,
-                label.Color.Y * 0.15f + 0.05f,
-                label.Color.Z * 0.15f + 0.05f,
-                style.ValueLabelBackgroundAlpha
-            );
-            drawList.AddRectFilled(bgMin, bgMax, ImGui.GetColorU32(bgColor), style.ValueLabelRounding);
-            
-            // Border in series color
-            var borderColor = new Vector4(label.Color.X, label.Color.Y, label.Color.Z, style.ValueLabelBorderAlpha);
-            drawList.AddRect(bgMin, bgMax, ImGui.GetColorU32(borderColor), style.ValueLabelRounding, 0, style.ValueLabelBorderThickness);
-            
-            // Text in series color
-            var textColor = new Vector4(label.Color.X, label.Color.Y, label.Color.Z, 1f);
-            var textPos = new Vector2(labelPos.X + padding, labelPos.Y + padding);
-            drawList.AddText(textPos, ImGui.GetColorU32(textColor), label.Text);
-            
-            // Collect bounds for hover detection
-            labelBounds.Add(new ValueLabelBounds(label.SeriesName, label.Value, label.Color, bgMin, bgMax));
+            drawList.PopClipRect();
         }
-        
-        drawList.PopClipRect();
         
         return labelBounds;
     }

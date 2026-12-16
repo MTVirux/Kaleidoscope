@@ -625,13 +625,23 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         ImGui.SetNextItemWidth(150);
         if (ImGui.InputInt("Max Cache Duration (hours)##CacheHours", ref maxHours, 24, 168))
         {
-            cacheConfig.MaxCacheHours = Math.Max(1, Math.Min(720, maxHours));
+            var newHours = Math.Max(1, Math.Min(720, maxHours));
+            var shortened = newHours < cacheConfig.MaxCacheHours;
+            cacheConfig.MaxCacheHours = newHours;
             _configService.Save();
+
+            // Apply a shorter duration right away; the cache also trims itself periodically.
+            if (shortened)
+            {
+                try { _currencyTrackerService.CacheService.TrimOldData(); }
+                catch (Exception ex) { LogService.Error(LogCategory.Cache, "Failed to trim cache after changing Max Cache Duration", ex); }
+            }
         }
         ImGuiHelpers.HelpMarker(
             "Maximum age of data kept in memory cache.\n\n" +
-            "Data older than this is trimmed during maintenance\n" +
-            "but remains available in the database.\n\n" +
+            "Older data is trimmed every few minutes (and right away\n" +
+            "when you lower this) but remains available in the database.\n" +
+            "Each series keeps its latest value.\n\n" +
             "• 24 hours: Minimal RAM, only recent data cached\n" +
             "• 168 hours (7 days): Good balance (default)\n" +
             "• 720 hours (30 days): Maximum history in cache\n\n" +
@@ -917,7 +927,7 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             ImGui.SameLine();
             if (_cleanupCurrencyCombo != null)
             {
-                _cleanupCurrencyCombo.Draw(200);
+                _cleanupCurrencyCombo.Draw(UiScale.Px(200f));
             }
             ImGuiHelpers.HelpMarker("Select the currency to delete data for (Gil, Tomestones, etc.)", sameLine: true, wrapMultiplier: 25f);
         }
@@ -927,7 +937,7 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
             ImGui.SameLine();
             if (_cleanupItemCombo != null)
             {
-                _cleanupItemCombo.Draw(250);
+                _cleanupItemCombo.Draw(UiScale.Px(250f));
             }
             ImGuiHelpers.HelpMarker("Select the game item to delete tracking data for. Only items with historical tracking enabled will have data.", sameLine: true, wrapMultiplier: 25f);
         }
@@ -937,7 +947,7 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
         ImGui.SameLine();
         if (_cleanupCharacterCombo != null)
         {
-            _cleanupCharacterCombo.Draw(200);
+            _cleanupCharacterCombo.Draw(UiScale.Px(200f));
         }
         ImGuiHelpers.HelpMarker("Select a specific character or 'All Characters' to delete data across all tracked characters.", sameLine: true, wrapMultiplier: 25f);
 
