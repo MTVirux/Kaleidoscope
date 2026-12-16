@@ -12,7 +12,16 @@ public sealed partial class KaleidoscopeDbService
     {
         public bool IsHealthy { get; init; }
         public List<string> Errors { get; init; } = new();
-        public string Summary => IsHealthy ? "ok" : $"{Errors.Count} error(s) found";
+
+        /// <summary>
+        /// The check could not run to the end for a reason other than damage (file locked, cancelled, no file), so
+        /// it says nothing either way. Never treated as corruption.
+        /// </summary>
+        public bool Inconclusive { get; init; }
+
+        public TimeSpan Elapsed { get; init; }
+
+        public string Summary => IsHealthy ? "ok" : Inconclusive ? "could not complete" : $"{Errors.Count} error(s) found";
     }
 
     /// <summary>
@@ -20,87 +29,89 @@ public sealed partial class KaleidoscopeDbService
     /// quick_check is faster than integrity_check — it skips verifying that table content
     /// matches indexes, but still catches most forms of corruption.
     /// </summary>
-    /// <returns>An IntegrityCheckResult indicating whether the database is healthy.</returns>
-    public IntegrityCheckResult QuickCheck()
-    {
-        if (_connection == null || string.IsNullOrEmpty(_dbPath))
-            return new IntegrityCheckResult { IsHealthy = false, Errors = { "No database connection" } };
-
-        try
-        {
-            return ExecuteReadThrowing(conn =>
-            {
-                var errors = new List<string>();
-
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "PRAGMA quick_check";
-                using var reader = cmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    var result = reader.GetString(0);
-                    if (!string.Equals(result, "ok", StringComparison.OrdinalIgnoreCase))
-                        errors.Add(result);
-                }
-
-                var isHealthy = errors.Count == 0;
-                if (isHealthy)
-                    LogService.Debug(LogCategory.Database, "[KaleidoscopeDb] Quick integrity check passed");
-                else
-                    LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Quick integrity check FAILED with {errors.Count} error(s)");
-
-                return new IntegrityCheckResult { IsHealthy = isHealthy, Errors = errors };
-            });
-        }
-        catch (Exception ex)
-        {
-            LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Quick integrity check threw: {ex.Message}", ex);
-            return new IntegrityCheckResult { IsHealthy = false, Errors = { $"Exception: {ex.Message}" } };
-        }
-    }
+    /// <remarks>
+    /// Runs on its own read-only connection. It takes tens of seconds on a large database; it used to run on the
+    /// shared read connection under its lock, which stalled every read in the plugin for the whole check.
+    /// </remarks>
+    public IntegrityCheckResult QuickCheck(CancellationToken ct = default)
+        => RunIntegrityPragma("PRAGMA quick_check", "Quick", ct);
 
     /// <summary>
     /// Runs PRAGMA integrity_check on the database. This is thorough but can be slow
     /// on large databases as it verifies every page, B-tree, index, and constraint.
-    /// Prefer QuickCheck() for startup/periodic checks.
+    /// Prefer QuickCheck() for periodic checks. Runs on its own read-only connection.
     /// </summary>
     /// <param name="maxErrors">Maximum number of errors to report (default 100).</param>
-    /// <returns>An IntegrityCheckResult indicating whether the database is healthy.</returns>
-    public IntegrityCheckResult FullIntegrityCheck(int maxErrors = 100)
-    {
-        if (_connection == null || string.IsNullOrEmpty(_dbPath))
-            return new IntegrityCheckResult { IsHealthy = false, Errors = { "No database connection" } };
+    public IntegrityCheckResult FullIntegrityCheck(int maxErrors = 100, CancellationToken ct = default)
+        => RunIntegrityPragma($"PRAGMA integrity_check({maxErrors})", "Full", ct);
 
+    private IntegrityCheckResult RunIntegrityPragma(string pragma, string label, CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(_dbPath) || !File.Exists(_dbPath))
+            return new IntegrityCheckResult { IsHealthy = false, Inconclusive = true, Errors = { "No database file" } };
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         try
         {
-            return ExecuteReadThrowing(conn =>
-            {
-                var errors = new List<string>();
+            using var conn = DatabaseBackup.OpenReadOnly(_dbPath);
+            using var interrupt = DatabaseBackup.InterruptOn(conn, ct);
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = pragma;
+            cmd.CommandTimeout = 0;
 
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = $"PRAGMA integrity_check({maxErrors})";
-                using var reader = cmd.ExecuteReader();
+            var errors = new List<string>();
+            using (var reader = cmd.ExecuteReader())
+            {
                 while (reader.Read())
                 {
                     var result = reader.GetString(0);
                     if (!string.Equals(result, "ok", StringComparison.OrdinalIgnoreCase))
                         errors.Add(result);
                 }
+            }
 
-                var isHealthy = errors.Count == 0;
-                if (isHealthy)
-                    LogService.Debug(LogCategory.Database, "[KaleidoscopeDb] Full integrity check passed");
-                else
-                    LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Full integrity check FAILED with {errors.Count} error(s)");
+            sw.Stop();
+            var isHealthy = errors.Count == 0;
+            if (isHealthy)
+                LogService.Info(LogCategory.Database, $"[KaleidoscopeDb] {label} integrity check passed in {sw.Elapsed.TotalSeconds:N1}s");
+            else
+            {
+                LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] {label} integrity check FAILED with {errors.Count} error(s) in {sw.Elapsed.TotalSeconds:N1}s");
+                MarkCorrupt($"{label} integrity check found {errors.Count} error(s)");
+            }
 
-                return new IntegrityCheckResult { IsHealthy = isHealthy, Errors = errors };
-            });
+            return new IntegrityCheckResult { IsHealthy = isHealthy, Errors = errors, Elapsed = sw.Elapsed };
+        }
+        catch (Exception ex) when (ct.IsCancellationRequested)
+        {
+            return new IntegrityCheckResult { IsHealthy = false, Inconclusive = true, Errors = { $"Cancelled: {ex.Message}" }, Elapsed = sw.Elapsed };
+        }
+        catch (SqliteException ex) when (ex.SqliteErrorCode is 11 or 26) // SQLITE_CORRUPT, SQLITE_NOTADB
+        {
+            LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] {label} integrity check hit damage: {ex.Message}", ex);
+            MarkCorrupt($"{label} integrity check hit damage: {ex.Message}");
+            return new IntegrityCheckResult { IsHealthy = false, Errors = { ex.Message }, Elapsed = sw.Elapsed };
         }
         catch (Exception ex)
         {
-            LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Full integrity check threw: {ex.Message}", ex);
-            return new IntegrityCheckResult { IsHealthy = false, Errors = { $"Exception: {ex.Message}" } };
+            LogService.Warning(LogCategory.Database, $"[KaleidoscopeDb] {label} integrity check could not run: {ex.Message}");
+            return new IntegrityCheckResult { IsHealthy = false, Inconclusive = true, Errors = { $"Exception: {ex.Message}" }, Elapsed = sw.Elapsed };
         }
     }
+
+    /// <summary>Records the outcome of an integrity check and flags the database as corrupt when it found damage.</summary>
+    public void RecordIntegrityCheck(IntegrityCheckResult result, string how)
+    {
+        if (result.Inconclusive)
+            return;
+        SetMaintenanceTime(IntegrityLastCheckKey, DateTime.UtcNow);
+        SetMaintenanceValue(IntegritySummaryKey, $"{DateTime.UtcNow:O} {how}: {result.Summary}");
+        if (!result.IsHealthy)
+            MarkCorrupt($"{how} found {result.Errors.Count} error(s)");
+    }
+
+    public const string IntegrityLastCheckKey = "integrity:last-check";
+    public const string IntegritySummaryKey = "integrity:summary";
 
     /// <summary>
     /// Creates a manual backup: a consistent copy made with SQLite's online backup API and verified

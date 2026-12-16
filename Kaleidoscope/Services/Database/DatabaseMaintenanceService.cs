@@ -13,7 +13,8 @@ namespace Kaleidoscope.Services.Database;
 /// Schedule: the first cycle starts a couple of minutes after the plugin loads, then one runs every hour. A cycle
 /// takes a backup when the newest automatic one is 24 hours old, or when a rewrite is due (a pending one-time repair,
 /// or price-history thinning, which runs once a day); it then runs those rewrites and rotates old backups
-/// (7 daily + 4 weekly). All work happens on a background
+/// (7 daily + 4 weekly). An integrity check is due weekly and after an unclean shutdown; the verification of the
+/// backup taken in the cycle is that check (quick_check on an exact page copy). All work happens on a background
 /// thread on the backup's own connections or in short write-lock batches, so the game and UI keep running.
 /// </remarks>
 public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
@@ -99,6 +100,20 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
         }
     }
 
+    private static readonly TimeSpan IntegrityInterval = TimeSpan.FromDays(7);
+    private bool _integrityCheckedThisSession;
+
+    /// <summary>An integrity check is owed weekly, and once after a session that did not shut down cleanly.</summary>
+    private bool IntegrityCheckDue()
+    {
+        if (_integrityCheckedThisSession)
+            return false;
+        if (_db.UncleanShutdownDetected)
+            return true;
+        var last = _db.GetMaintenanceTime(KaleidoscopeDbService.IntegrityLastCheckKey);
+        return last == null || DateTime.UtcNow - last.Value >= IntegrityInterval;
+    }
+
     private const string ThinningLastRunKey = "thinning:last-run";
     private const string ThinningSummaryKey = "thinning:summary";
     private static readonly TimeSpan ThinningInterval = TimeSpan.FromHours(24);
@@ -139,14 +154,27 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
 
         var newest = BackupCatalog.NewestAutomatic(_db.ListBackups());
         var backupDue = newest == null || DateTime.UtcNow - newest.TakenUtc >= BackupCatalog.DailyInterval;
-        if (!backupDue && !thinningDue && pendingRepairs.Count == 0)
+        var integrityDue = IntegrityCheckDue();
+        if (!backupDue && !thinningDue && !integrityDue && pendingRepairs.Count == 0)
             return;
 
-        // Data is rewritten only straight after a backup that was verified in this same cycle.
+        // Data is rewritten only straight after a backup that was verified in this same cycle. The backup's
+        // verification runs quick_check on an exact page copy, so it doubles as the integrity check.
         // Routine daily thinning rides on the daily backup; a one-time repair gets its own labelled backup.
         var backup = TakeBackup(pendingRepairs.Count > 0 ? BackupCatalog.KindPreMaintenance : BackupCatalog.KindDaily, ct);
-        if (!backup.Success)
+        if (backup.Success)
         {
+            _integrityCheckedThisSession = true;
+        }
+        else
+        {
+            if (integrityDue && !backup.IntegrityFailure)
+            {
+                // No backup (e.g. not enough disk space), but the check is still owed: run it on its own.
+                var check = _db.QuickCheck(ct);
+                _db.RecordIntegrityCheck(check, "scheduled quick_check");
+                if (!check.Inconclusive) _integrityCheckedThisSession = true;
+            }
             LastCycleSummary = $"{DateTime.Now:g}: backup failed ({backup.Message}); no cleanup or repair ran";
             return;
         }

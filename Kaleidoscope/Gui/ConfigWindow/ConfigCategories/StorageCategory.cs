@@ -672,35 +672,6 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
 
         ImGui.Spacing();
 
-        // Pre-populate on startup
-        ConfigUiHelpers.ConfigCheckbox("Pre-populate Cache on Startup##PrePopulate",
-            () => cacheConfig.PrePopulateOnStartup,
-            value => { cacheConfig.PrePopulateOnStartup = value; _configService.Save(); });
-        ImGuiHelpers.HelpMarker(
-            "When enabled, loads recent data from database into cache at startup.\n\n" +
-            "Enabled: Graphs display immediately, slightly longer startup.\n" +
-            "Disabled: Faster startup, data loads on-demand (slower first graph).\n\n" +
-            "Recommended: Enabled for best user experience.", sameLine: true, wrapMultiplier: 25f);
-
-        if (cacheConfig.PrePopulateOnStartup)
-        {
-            ImGui.Indent();
-            var startupHours = cacheConfig.StartupLoadHours;
-            ImGui.SetNextItemWidth(120);
-            if (ImGui.InputInt("Startup Load Hours##StartupHours", ref startupHours, 6, 24))
-            {
-                cacheConfig.StartupLoadHours = Math.Max(1, Math.Min(168, startupHours));
-                _configService.Save();
-            }
-            ImGuiHelpers.HelpMarker(
-                "Hours of historical data to load from database at startup.\n\n" +
-                "• 6 hours: Fast startup, limited initial history\n" +
-                "• 24 hours: Good balance (default)\n" +
-                "• 168 hours: Full week of history, slower startup\n\n" +
-                "Additional history loads on-demand when scrolling graphs.", sameLine: true, wrapMultiplier: 25f);
-            ImGui.Unindent();
-        }
-
         // Show current cache stats if available
         // Constants for memory estimation
         const int bytesPerPoint = 16; // timestamp (8) + value (8)

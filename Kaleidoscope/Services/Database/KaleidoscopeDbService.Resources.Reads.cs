@@ -631,4 +631,15 @@ public sealed partial class KaleidoscopeDbService
             return result;
         });
     }
+
+    /// <summary>Row count of the resources table, or null if it cannot be read.</summary>
+    public long? CountResourceRows()
+    {
+        return ExecuteRead<long?>("CountResourceRows", null, conn =>
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM resources";
+            return Convert.ToInt64(cmd.ExecuteScalar());
+        }, debugLog: true);
+    }
 }

@@ -361,35 +361,28 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
         _cacheSizeKb = cacheSizeMb * 1024;
         EnsureConnection();
 
-        // Startup integrity check — detect corruption but do NOT auto-repair.
-        // Repair involves ClearAllPools + file moves which is unsafe during DI construction
-        // (can nuke connection pools for other services mid-resolution and cascade into
-        // ObjectDisposedException). Instead, just set the flag so the UI can direct the user
-        // to Settings > Storage > Database Health > Repair.
-        if (_connection != null)
+        // No integrity check here: it took 30-70 s on a large file, ran again in the startup tests, and blocked
+        // every read while it ran. DatabaseMaintenanceService runs it in the background on its own connection,
+        // weekly or after an unclean shutdown, which this marker detects (it is removed on a clean Dispose).
+        _sessionMarkerPath = string.IsNullOrEmpty(_dbPath) ? null : _dbPath + ".session";
+        try
         {
-            try
-            {
-                var check = QuickCheck();
-                if (!check.IsHealthy)
-                {
-                    _isCorrupt = true;
-                    LogService.Error(LogCategory.Database,
-                        $"[KaleidoscopeDb] Startup integrity check FAILED ({check.Errors.Count} error(s)). " +
-                        "Use Settings > Storage > Database Health > Repair to attempt recovery.");
-                }
-                else
-                {
-                    LogService.Debug(LogCategory.Database, "[KaleidoscopeDb] Startup integrity check passed");
-                }
-            }
-            catch (Exception ex)
-            {
-                LogService.Error(LogCategory.Database,
-                    $"[KaleidoscopeDb] Startup integrity check threw: {ex.Message}", ex);
-            }
+            if (_sessionMarkerPath == null) return;
+            UncleanShutdownDetected = File.Exists(_sessionMarkerPath);
+            File.WriteAllText(_sessionMarkerPath, DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+            if (UncleanShutdownDetected)
+                LogService.Warning(LogCategory.Database, "[KaleidoscopeDb] The last session did not shut down cleanly; an integrity check will run in the background");
+        }
+        catch (Exception ex)
+        {
+            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Session marker unavailable: {ex.Message}");
         }
     }
+
+    private readonly string? _sessionMarkerPath;
+
+    /// <summary>True when the previous session ended without a clean Dispose (game crash, forced unload).</summary>
+    public bool UncleanShutdownDetected { get; }
 
     private void EnsureConnection()
     {
@@ -761,6 +754,16 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
             _readConnection?.Close();
             _readConnection?.Dispose();
             _readConnection = null;
+        }
+
+        try
+        {
+            if (_sessionMarkerPath != null)
+                File.Delete(_sessionMarkerPath);
+        }
+        catch (Exception ex)
+        {
+            LogService.Debug(LogCategory.Database, $"[KaleidoscopeDb] Could not remove session marker: {ex.Message}");
         }
     }
 }

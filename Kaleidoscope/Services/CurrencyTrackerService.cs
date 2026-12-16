@@ -110,7 +110,8 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
 
         _dbService.MigrateStoredNames();
 
-        PopulateCacheFromDatabase();
+        // No startup preload of history into the cache: it read ~23,600 series at every start, and graphs and
+        // tables query resource_history directly; only the Tests tab looked at the preloaded points.
 
         _inventoryChangeService.OnValuesChanged += OnValuesChanged;
 
@@ -275,93 +276,6 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
         catch (Exception ex)
         {
             LogService.Error(LogCategory.CurrencyTracker, $"[CurrencyTrackerService] Background worker crashed: {ex.Message}", ex);
-        }
-    }
-
-    private void PopulateCacheFromDatabase()
-    {
-        var cacheConfig = _configService.Config.TimeSeriesCacheConfig;
-        if (!cacheConfig.PrePopulateOnStartup)
-        {
-            LogService.Debug(LogCategory.CurrencyTracker, "[CurrencyTrackerService] Cache pre-population disabled");
-            return;
-        }
-
-        try
-        {
-            var cutoffTime = DateTime.UtcNow.AddHours(-cacheConfig.StartupLoadHours);
-            var loadedSeries = 0;
-            var loadedPoints = 0L;
-
-            // Character names are now loaded by CharacterDataCacheService.Initialize()
-            LogService.Debug(LogCategory.CurrencyTracker, $"[CurrencyTrackerService] Character data cache has {_characterDataCache.CachedCharacterCount} characters");
-
-            foreach (var dataType in _registry.Definitions.Keys)
-            {
-                var variable = dataType.ToString();
-
-                var characters = _dbService.GetAvailableCharacters(variable);
-                if (characters.Count == 0) continue;
-
-                foreach (var charId in characters)
-                {
-                    var points = _dbService.GetPointsSince(variable, charId, cutoffTime);
-                    if (points.Count > 0)
-                    {
-                        _cacheService.PopulateFromDatabase(variable, charId, points);
-                        loadedSeries++;
-                        loadedPoints += points.Count;
-                    }
-                    else
-                    {
-                        // No points within time window - ensure we still have the latest value
-                        // This handles cases where data exists but hasn't changed recently
-                        var lastPoint = _dbService.GetLastPointForCharacter(variable, charId);
-                        if (lastPoint.HasValue)
-                        {
-                            _cacheService.PopulateFromDatabase(variable, charId, new[] { lastPoint.Value });
-                            loadedSeries++;
-                            loadedPoints++;
-                        }
-                    }
-                }
-            }
-            
-            // Also load item tracking data (Item_*, ItemRetainer_*, ItemRetainerX_*)
-            var itemVariables = _dbService.GetAllVariablesWithPrefix("Item");
-            foreach (var variable in itemVariables)
-            {
-                var characters = _dbService.GetAvailableCharacters(variable);
-                if (characters.Count == 0) continue;
-
-                foreach (var charId in characters)
-                {
-                    var points = _dbService.GetPointsSince(variable, charId, cutoffTime);
-                    if (points.Count > 0)
-                    {
-                        _cacheService.PopulateFromDatabase(variable, charId, points);
-                        loadedSeries++;
-                        loadedPoints += points.Count;
-                    }
-                    else
-                    {
-                        // No points within time window - ensure we still have the latest value
-                        var lastPoint = _dbService.GetLastPointForCharacter(variable, charId);
-                        if (lastPoint.HasValue)
-                        {
-                            _cacheService.PopulateFromDatabase(variable, charId, new[] { lastPoint.Value });
-                            loadedSeries++;
-                            loadedPoints++;
-                        }
-                    }
-                }
-            }
-
-            LogService.Info(LogCategory.CurrencyTracker, $"[CurrencyTrackerService] Cache populated: {loadedSeries} series, {loadedPoints} points from last {cacheConfig.StartupLoadHours}h");
-        }
-        catch (Exception ex)
-        {
-            LogService.Error(LogCategory.CurrencyTracker, $"[CurrencyTrackerService] Failed to populate cache from database: {ex.Message}");
         }
     }
 

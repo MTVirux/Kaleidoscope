@@ -630,13 +630,10 @@ public sealed class TimeSeriesCacheConfig
     /// </summary>
     public int MaxCacheHours { get; set; } = 168;
 
+    /// <summary>No longer used: the cache is not preloaded at startup. Kept so existing configs still load.</summary>
     public bool PrePopulateOnStartup { get; set; } = true;
 
-    /// <summary>
-    /// Hours of historical data to load from DB on startup.
-    /// Only applies when PrePopulateOnStartup is true.
-    /// Default: 24 hours.
-    /// </summary>
+    /// <summary>No longer used: the cache is not preloaded at startup. Kept so existing configs still load.</summary>
     public int StartupLoadHours { get; set; } = 24;
 }
 

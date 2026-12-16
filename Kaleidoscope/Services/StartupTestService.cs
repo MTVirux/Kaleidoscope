@@ -139,19 +139,17 @@ public sealed class StartupTestService : IRequiredService
         if (db == null)
             return (false, "DbService is null", null);
 
-        var result = db.QuickCheck();
-        if (result.IsHealthy)
-            return (true, "Database integrity OK", null);
+        // The check itself runs in the background (weekly, or after an unclean shutdown) on its own connection;
+        // running it here too took 30-70 s and blocked every read in the plugin meanwhile.
+        if (db.IsCorrupt)
+        {
+            LogService.Error(LogCategory.Database,
+                "[StartupTest] DATABASE CORRUPTION DETECTED. Use the Storage tab in Settings to run a database repair.");
+            return (false, "Database is corrupt", db.GetMaintenanceValue(KaleidoscopeDbService.IntegritySummaryKey));
+        }
 
-        var errorSummary = string.Join("; ", result.Errors.Take(5));
-        if (result.Errors.Count > 5)
-            errorSummary += $" (and {result.Errors.Count - 5} more)";
-
-        LogService.Error(LogCategory.Database,
-            $"[StartupTest] DATABASE CORRUPTION DETECTED — {result.Errors.Count} error(s). " +
-            "Use the Storage tab in Settings to run a database repair.");
-
-        return (false, $"Database is corrupt: {result.Errors.Count} error(s)", errorSummary);
+        var last = db.GetMaintenanceValue(KaleidoscopeDbService.IntegritySummaryKey);
+        return (true, last == null ? "No integrity check yet (runs in the background)" : "Last integrity check passed", last);
     }
 
     private (bool Passed, string Message, string? Details) TestCacheService()
@@ -194,11 +192,9 @@ public sealed class StartupTestService : IRequiredService
 
         try
         {
-            var conn = db.GetWriterConnection();
-            if (conn == null) return (false, "Writer connection is null", null);
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM resources";
-            var count = (long)(cmd.ExecuteScalar() ?? 0L);
+            // Through the locked read path: using the writer connection from this thread raced the resource writer.
+            var count = db.CountResourceRows();
+            if (count == null) return (false, "resources table not reachable", null);
             return (true, $"resources table reachable, {count} rows", null);
         }
         catch (Exception ex)

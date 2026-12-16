@@ -87,6 +87,9 @@ public sealed partial class KaleidoscopeDbService
 
             if (result.Success)
             {
+                // Verification ran quick_check on an exact page copy of this snapshot: that is an integrity check
+                // of the live file, so the weekly check need not read the whole file again.
+                RecordIntegrityCheck(new IntegrityCheckResult { IsHealthy = true }, $"verification of {kind} backup");
                 LogService.Info(LogCategory.Database,
                     $"[KaleidoscopeDb] Backup ({kind}) written and verified in {sw.Elapsed.TotalSeconds:N1}s: {Path.GetFileName(dest)} — {result.Message}");
                 lock (_newestBackupLock)
@@ -100,10 +103,8 @@ public sealed partial class KaleidoscopeDbService
                 LogService.Error(LogCategory.Database, $"[KaleidoscopeDb] Backup ({kind}) failed after {sw.Elapsed.TotalSeconds:N1}s: {result.Message}");
                 if (result.IntegrityFailure)
                 {
-                    // The copy is page-for-page, so damaged pages in it came from the live file.
-                    var live = QuickCheck();
-                    if (!live.IsHealthy)
-                        MarkCorrupt($"Backup verification and quick_check both failed ({live.Errors.Count} error(s))");
+                    // The copy is page-for-page, so damaged pages in it most likely came from the live file.
+                    RecordIntegrityCheck(QuickCheck(ct), "quick_check after a backup failed verification");
                 }
             }
 
