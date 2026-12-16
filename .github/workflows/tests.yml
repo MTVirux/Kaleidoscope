@@ -1,15 +1,12 @@
 name: Tests
 
-# Runs the unit tests on every push. Release workflows don't depend on this one and build only the
-# plugin project, so a failing test is reported here without blocking a release.
+# Runs the unit tests on every push (each push gets its own run; a newer push doesn't cancel it).
+# Release workflows don't depend on this one and build only the plugin project, so a failing test
+# is reported here without blocking a release.
 on:
   push:
   pull_request:
   workflow_dispatch:
-
-concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
 
 permissions:
   contents: read
