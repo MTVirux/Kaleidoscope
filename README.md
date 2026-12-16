@@ -30,8 +30,9 @@ The build scripts hold a repo-wide lock so debug and release builds can't run at
 
 - `pwsh .\scripts\publish\testing.ps1` - publish a testing build
 - `pwsh .\scripts\publish\release.ps1` - publish a release (must be on `main`)
+- `pwsh .\scripts\publish\check_version.ps1` - show the latest release and testing tags and the next versions
 
-Both require the local branch to be up to date with the remote.
+The testing and release scripts require the local branch to be up to date with the remote.
 
 ## Conventions
 
