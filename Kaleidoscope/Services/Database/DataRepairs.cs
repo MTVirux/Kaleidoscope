@@ -122,4 +122,64 @@ public static class DataRepairs
 
         return new CounterRepairResult(restored, removed);
     }
+
+    /// <summary>How far after a sample row the resource writer's row for the same change can land.</summary>
+    public static readonly TimeSpan DuplicateWindow = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// Finds the history rows that the currency tracker wrote as duplicates of the resource writer's own rows
+    /// (see <see cref="ResourceCatalog.IsRecordedByResourceWriter"/>). A row is a duplicate when it is a plain
+    /// sample (change_amount 0, no source) in one of those series and either
+    /// <list type="bullet">
+    /// <item>repeats the quantity of the row before it in the same series (it records no change), or</item>
+    /// <item>has the same quantity as the next row, which is a real change record (non-zero change) written
+    /// within <see cref="DuplicateWindow"/> (the sample happened to be written first).</item>
+    /// </list>
+    /// Rows that are the only record of a change are never selected. Read-only; returns ids per series.
+    /// </summary>
+    public static Dictionary<(int Container, uint ItemId), List<long>> FindDuplicateSamples(
+        SqliteConnection reader, IEnumerable<(Container Container, uint ItemId)> series)
+    {
+        var result = new Dictionary<(int, uint), List<long>>();
+        foreach (var (container, itemId) in series)
+        {
+            var ids = new List<long>();
+            using var cmd = reader.CreateCommand();
+            cmd.CommandText = @"
+                SELECT id FROM (
+                    SELECT id, change_amount, source_kind, source_detail, quantity, timestamp,
+                           LAG(quantity)       OVER w AS prev_qty,
+                           LEAD(quantity)      OVER w AS next_qty,
+                           LEAD(change_amount) OVER w AS next_change,
+                           LEAD(timestamp)     OVER w AS next_ts
+                    FROM resource_history
+                    WHERE item_id = $item AND container = $cont
+                    WINDOW w AS (PARTITION BY owner_id ORDER BY timestamp, id))
+                WHERE change_amount = 0 AND source_kind = 0 AND source_detail IS NULL
+                  AND (quantity = prev_qty
+                       OR (quantity = next_qty AND next_change != 0 AND next_ts - timestamp <= $window))
+                ORDER BY id";
+            cmd.Parameters.AddWithValue("$item", (long)itemId);
+            cmd.Parameters.AddWithValue("$cont", (int)container);
+            cmd.Parameters.AddWithValue("$window", DuplicateWindow.Ticks);
+            using (var r = cmd.ExecuteReader())
+            {
+                while (r.Read())
+                    ids.Add(r.GetInt64(0));
+            }
+            if (ids.Count > 0)
+                result[((int)container, itemId)] = ids;
+        }
+        return result;
+    }
+
+    /// <summary>Deletes resource_history rows by id inside the caller's transaction. Returns rows deleted.</summary>
+    public static int DeleteHistoryRows(SqliteConnection conn, SqliteTransaction? tx, IReadOnlyList<long> ids)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "DELETE FROM resource_history WHERE id IN (SELECT value FROM json_each($ids))";
+        cmd.Parameters.AddWithValue("$ids", "[" + string.Join(",", ids.Select(i => i.ToString(System.Globalization.CultureInfo.InvariantCulture))) + "]");
+        return cmd.ExecuteNonQuery();
+    }
 }

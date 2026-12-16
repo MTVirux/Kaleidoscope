@@ -50,6 +50,7 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
         _repairs = new OneTimeRepair[]
         {
             new("counter-slots-v1", "Restore currencies that overwrote each other", _ => RestoreCounterSlots()),
+            new("duplicate-currency-rows-v1", "Remove duplicate currency history rows", RemoveDuplicateCurrencyRows),
         };
         _loop = Task.Run(() => RunLoopAsync(_cts.Token));
     }
@@ -249,6 +250,16 @@ public sealed class DatabaseMaintenanceService : IRequiredService, IDisposable
             LogService.Error(LogCategory.Database, $"[DbMaintenance] Price history thinning failed, will retry next cycle: {ex.Message}", ex);
             done.Add($"price history thinning failed: {ex.Message}");
         }
+    }
+
+    private string RemoveDuplicateCurrencyRows(CancellationToken ct)
+    {
+        var removed = _db.RemoveDuplicateCurrencySamples(ct);
+        var total = removed.Values.Sum();
+        if (total == 0)
+            return "no duplicate rows found";
+        var detail = string.Join(", ", removed.OrderByDescending(kv => kv.Value).Select(kv => $"{kv.Key} {kv.Value:N0}"));
+        return $"{total:N0} duplicate row(s) removed ({detail})";
     }
 
     /// <summary>

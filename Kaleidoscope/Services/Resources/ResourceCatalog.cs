@@ -243,6 +243,32 @@ public static class ResourceCatalog
         ["InventoryValueItems"] = (Container.SpecialPlayer, 1_000_007),
     };
 
+    /// <summary>Synthetic per-character metrics written only as samples (no capture writes their history).</summary>
+    private const uint InventoryFreeSlotsItemId = 1_000_006;
+    private const uint InventoryValueItemsItemId = 1_000_007;
+
+    /// <summary>
+    /// True when the resource writer already records this legacy series' history: its samples land on the same
+    /// (owner, container, item) rows that capturing the resource writes, with the change amount and source. These
+    /// are the game-memory counters (gil, MGP, Wolf Marks, Allied Seals), FC credits and the Currency-container
+    /// items. Writing a sample for them as well stored every change twice.
+    /// </summary>
+    public static bool IsRecordedByResourceWriter(string variable)
+        => TrackedDataLegacyMap.TryGetValue(variable, out var m) && IsWriterRecordedSeries(m.Container, m.ItemId);
+
+    /// <summary>The (container, item) series whose samples duplicate the resource writer's own history rows.</summary>
+    public static IReadOnlyList<(Container Container, uint ItemId)> WriterRecordedSampleSeries { get; } =
+        TrackedDataLegacyMap.Values.Where(m => IsWriterRecordedSeries(m.Container, m.ItemId)).Distinct().ToList();
+
+    private static bool IsWriterRecordedSeries(Container container, uint itemId)
+        => container switch
+        {
+            Container.SpecialPlayer => itemId is not (InventoryFreeSlotsItemId or InventoryValueItemsItemId),
+            Container.SpecialFreeCompany => true,
+            Container.Currency => true,
+            _ => false,
+        };
+
     /// <summary>
     /// Lazy reverse index: (itemId, container) → legacy variable name.
     /// Built once on first use from <see cref="TrackedDataLegacyMap"/>.

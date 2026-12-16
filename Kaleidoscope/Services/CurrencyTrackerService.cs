@@ -217,10 +217,13 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
                 // Update cache immediately (main thread) for instant UI access
                 var isNewValue = _cacheService.AddPoint(variable, cid, value);
                 
-                // Queue DB write (background thread) for persistence
+                // Queue DB write (background thread) for persistence. Series the resource writer already records
+                // (gil, MGP, Wolf Marks, Allied Seals, FC credits, Currency items) are not written again: doing so
+                // stored every change twice. The work item still carries the character name to persist.
                 if (isNewValue)
                 {
-                    var workItem = new SampleWorkItem(cid, variable, value, characterName);
+                    var writeSample = !Kaleidoscope.Services.Resources.ResourceCatalog.IsRecordedByResourceWriter(variable);
+                    var workItem = new SampleWorkItem(cid, variable, value, characterName, writeSample);
                     _sampleQueue.Writer.TryWrite(workItem);
                 }
             }
@@ -250,7 +253,9 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
 
                     try
                     {
-                        var inserted = _dbService.SaveSampleIfChanged(workItem.Variable, workItem.CharacterId, workItem.Value);
+                        var inserted = workItem.WriteSample
+                            ? _dbService.SaveSampleIfChanged(workItem.Variable, workItem.CharacterId, workItem.Value)
+                            : true;   // recorded by the resource writer; only the name is persisted here
 
                         if (inserted && !string.IsNullOrEmpty(workItem.CharacterName)
                             && _gameState.ValidateCharacterName(workItem.CharacterName))
@@ -610,9 +615,11 @@ public sealed class CurrencyTrackerService : IDisposable, IRequiredService
 /// <param name="Variable">The variable name (e.g., "Gil", "TomestonePoetics").</param>
 /// <param name="Value">The sampled value.</param>
 /// <param name="CharacterName">The character name to save (captured on main thread).</param>
+/// <param name="WriteSample">False when the resource writer already records this series; only the name is saved.</param>
 internal readonly record struct SampleWorkItem(
     ulong CharacterId,
     string Variable,
     long Value,
-    string? CharacterName
+    string? CharacterName,
+    bool WriteSample = true
 );

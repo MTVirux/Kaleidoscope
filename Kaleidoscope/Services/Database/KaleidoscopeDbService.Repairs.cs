@@ -12,6 +12,38 @@ public sealed partial class KaleidoscopeDbService
         => ExecuteWriteThrowing(conn => RunInTransaction(tx => DataRepairs.RestoreCounterSlots(conn, tx)));
 
     /// <summary>
+    /// Deletes the duplicate currency history rows the currency tracker wrote next to the resource writer's own
+    /// rows (see <see cref="DataRepairs.FindDuplicateSamples"/>). Plans on a dedicated read-only connection, then
+    /// deletes in batches of 5,000, each its own short write transaction. Returns rows deleted per series.
+    /// </summary>
+    public IReadOnlyDictionary<string, int> RemoveDuplicateCurrencySamples(CancellationToken ct)
+    {
+        if (string.IsNullOrEmpty(_dbPath))
+            throw new InvalidOperationException("No database path configured");
+
+        Dictionary<(int Container, uint ItemId), List<long>> found;
+        using (var reader = DatabaseBackup.OpenReadOnly(_dbPath))
+            found = DataRepairs.FindDuplicateSamples(reader, Resources.ResourceCatalog.WriterRecordedSampleSeries);
+
+        var removed = new Dictionary<string, int>();
+        foreach (var ((container, itemId), ids) in found)
+        {
+            var deleted = 0;
+            for (var i = 0; i < ids.Count; i += HistoryThinning.DeleteBatchSize)
+            {
+                ct.ThrowIfCancellationRequested();
+                var batch = ids.GetRange(i, Math.Min(HistoryThinning.DeleteBatchSize, ids.Count - i));
+                deleted += ExecuteWriteThrowing(conn => RunInTransaction(tx => DataRepairs.DeleteHistoryRows(conn, tx, batch)));
+                Thread.Sleep(5);
+            }
+            var name = Resources.ResourceCatalog.GetLegacyVariableName(itemId, (Kaleidoscope.Models.Resources.Container)container)
+                       ?? $"item {itemId} in container {container}";
+            removed[name] = deleted;
+        }
+        return removed;
+    }
+
+    /// <summary>
     /// Thins price history by age (see <see cref="HistoryThinning"/>). Reads on a dedicated read-only connection;
     /// deletes in batches of <see cref="HistoryThinning.DeleteBatchSize"/>, each its own short write transaction, so
     /// other writers get in between. Throws on failure; batches already committed stay committed and the next run
