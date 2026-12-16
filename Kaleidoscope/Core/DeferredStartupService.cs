@@ -32,6 +32,14 @@ internal sealed class DeferredStartupService : IDisposable
     private readonly int _totalServices;
     private readonly Stopwatch _elapsed = Stopwatch.StartNew();
     private readonly CancellationTokenSource _cts = new();
+    private readonly Task _resolveTask;
+
+    /// <summary>
+    /// How long plugin shutdown waits for the service being constructed when unloaded mid-startup.
+    /// Long enough for a database open or migration step; bounded so a hung constructor cannot
+    /// hold the game forever.
+    /// </summary>
+    private static readonly TimeSpan ShutdownWait = TimeSpan.FromSeconds(15);
 
     private string _currentMessage;
     private double _nextMessageTime;
@@ -72,7 +80,7 @@ internal sealed class DeferredStartupService : IDisposable
         var provider = services.Provider!;
         var token = _cts.Token;
 
-        Task.Run(() =>
+        _resolveTask = Task.Run(() =>
         {
             try
             {
@@ -96,6 +104,10 @@ internal sealed class DeferredStartupService : IDisposable
         _framework.Update += OnFrameworkUpdate;
     }
 
+    /// <summary>
+    /// Stops resolving further services and waits for the one being constructed, so plugin
+    /// shutdown never disposes services while startup is still creating them on another thread.
+    /// </summary>
     public void Dispose()
     {
         if (_disposed)
@@ -104,6 +116,23 @@ internal sealed class DeferredStartupService : IDisposable
         _disposed = true;
         _framework.Update -= OnFrameworkUpdate;
         _cts.Cancel();
+
+        if (!_resolveTask.IsCompleted)
+        {
+            try
+            {
+                if (!_resolveTask.Wait(ShutdownWait))
+                    LogService.Warning($"Deferred startup did not stop within {ShutdownWait.TotalSeconds:F0}s; shutting down anyway.");
+            }
+            catch (AggregateException)
+            {
+                // Cancellation or a constructor failure; either way startup has stopped.
+            }
+
+            // Unloaded before startup finished: drop the progress notification.
+            _notification.DismissNow();
+        }
+
         _cts.Dispose();
     }
 

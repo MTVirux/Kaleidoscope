@@ -59,6 +59,12 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
     private volatile bool _repairing;
 
     /// <summary>
+    /// Set once Dispose starts. A call arriving afterwards (a background task finishing late during
+    /// unload) must not reopen the database file.
+    /// </summary>
+    private volatile bool _disposed;
+
+    /// <summary>
     /// Whether the database is currently in a corrupt state. Check this property to
     /// show persistent warnings in the UI or to gracefully degrade functionality.
     /// </summary>
@@ -389,11 +395,13 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
     {
         if (string.IsNullOrEmpty(_dbPath)) return;
         if (_repairing) return; // Don't reopen while RepairDatabase is doing file operations
+        if (_disposed) return; // Never reopen after shutdown
 
         lock (_writeLock)
         {
             if (_connection != null) return;
             if (_repairing) return; // Re-check after acquiring lock
+            if (_disposed) return;
 
             try
             {
@@ -490,6 +498,7 @@ public sealed partial class KaleidoscopeDbService : IDisposable, IRequiredServic
     {
         if (string.IsNullOrEmpty(_dbPath)) return;
         if (_repairing) return; // Don't reopen while RepairDatabase is doing file operations
+        if (_disposed) return; // Never reopen after shutdown
         if (_readConnection != null) return;
 
         try
@@ -723,6 +732,7 @@ CREATE TABLE IF NOT EXISTS maintenance_state (
 
     public void Dispose()
     {
+        _disposed = true;
         _checkpointTimer?.Dispose();
         _checkpointTimer = null;
 

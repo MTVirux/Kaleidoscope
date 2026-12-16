@@ -16,6 +16,8 @@ public sealed class TitleScreenMenuService : IDisposable, IRequiredService
     private readonly ITextureProvider _textureProvider;
     private readonly IDalamudPluginInterface _pluginInterface;
     private readonly IFramework _framework;
+    private readonly object _entryLock = new();
+    private bool _disposed;
     private readonly WindowService _windowService;
 
     private IReadOnlyTitleScreenMenuEntry? _menuEntry;
@@ -35,7 +37,9 @@ public sealed class TitleScreenMenuService : IDisposable, IRequiredService
 
         // Deferred startup builds this on a background thread; AddEntry mutates the title-screen
         // menu list that the game iterates on the framework thread, so marshal the registration.
-        _framework.RunOnFrameworkThread(CreateEntry).GetAwaiter().GetResult();
+        // Not awaited: plugin shutdown waits for deferred startup on the framework thread, so
+        // blocking here could deadlock an early unload. CreateEntry skips itself after Dispose.
+        _ = _framework.RunOnFrameworkThread(CreateEntry);
 
         LogService.Debug(LogCategory.UI, "TitleScreenMenuService initialized");
     }
@@ -54,7 +58,12 @@ public sealed class TitleScreenMenuService : IDisposable, IRequiredService
             }
 
             var icon = _textureProvider.GetFromFile(iconPath);
-            _menuEntry = _titleScreenMenu.AddEntry("Kaleidoscope", icon, OnMenuEntryClicked);
+            lock (_entryLock)
+            {
+                if (_disposed)
+                    return;
+                _menuEntry = _titleScreenMenu.AddEntry("Kaleidoscope", icon, OnMenuEntryClicked);
+            }
             LogService.Debug(LogCategory.UI, "Title screen menu entry added");
         }
         catch (Exception ex)
@@ -65,8 +74,12 @@ public sealed class TitleScreenMenuService : IDisposable, IRequiredService
 
     private void RemoveEntry()
     {
-        if (_menuEntry != null)
+        lock (_entryLock)
         {
+            _disposed = true;
+            if (_menuEntry == null)
+                return;
+
             try
             {
                 _titleScreenMenu.RemoveEntry(_menuEntry);

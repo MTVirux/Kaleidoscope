@@ -26,6 +26,7 @@ public sealed class FrameLimiterService : IDisposable, IService
     private const string ChillFramesEnableLimiter = "ChillFrames.EnableLimiter";
     
     private readonly IFramework _framework;
+    private volatile bool _disposed;
     private readonly IPluginLog _log;
     private readonly ConfigurationService _configService;
     private readonly IDalamudPluginInterface _pluginInterface;
@@ -130,8 +131,13 @@ public sealed class FrameLimiterService : IDisposable, IService
 
         // Deferred startup constructs this on a background thread; subscribe to the framework
         // update on the framework thread so the handler is hooked in the update dispatcher's
-        // own context rather than off-thread.
-        _framework.RunOnFrameworkThread(() => { _framework.Update += OnFrameworkUpdate; }).GetAwaiter().GetResult();
+        // own context rather than off-thread. Not awaited: plugin shutdown waits for deferred
+        // startup on the framework thread, so blocking here could deadlock an early unload.
+        _ = _framework.RunOnFrameworkThread(() =>
+        {
+            if (!_disposed)
+                _framework.Update += OnFrameworkUpdate;
+        });
 
         if (_isEnabled)
         {
@@ -259,6 +265,7 @@ public sealed class FrameLimiterService : IDisposable, IService
     /// </summary>
     public void Dispose()
     {
+        _disposed = true;
         _framework.Update -= OnFrameworkUpdate;
         
         // Re-enable ChillFrames if we disabled it
