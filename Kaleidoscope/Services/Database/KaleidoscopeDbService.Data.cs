@@ -129,8 +129,9 @@ public sealed partial class KaleidoscopeDbService
             using var cmd = conn.CreateCommand();
             cmd.Parameters.AddWithValue("$iid", (long)mapping.Value.ItemId);
             cmd.Parameters.AddWithValue("$cont", (int)mapping.Value.Container);
-            cmd.Parameters.AddWithValue("$start", start.Ticks);
-            cmd.Parameters.AddWithValue("$end", end.Ticks);
+            var (startTicks, endTicks) = HistoryRange.ToUtcBounds(start, end);   // rows are stored in UTC ticks
+            cmd.Parameters.AddWithValue("$start", startTicks);
+            cmd.Parameters.AddWithValue("$end", endTicks);
 
             if (characterId.HasValue && characterId.Value != 0)
             {
@@ -184,8 +185,9 @@ public sealed partial class KaleidoscopeDbService
             using var cmd = conn.CreateCommand();
             cmd.Parameters.AddWithValue("$iid", (long)mapping.Value.ItemId);
             cmd.Parameters.AddWithValue("$cont", (int)mapping.Value.Container);
-            cmd.Parameters.AddWithValue("$start", start.Ticks);
-            cmd.Parameters.AddWithValue("$end", end.Ticks);
+            var (startTicks, endTicks) = HistoryRange.ToUtcBounds(start, end);   // rows are stored in UTC ticks
+            cmd.Parameters.AddWithValue("$start", startTicks);
+            cmd.Parameters.AddWithValue("$end", endTicks);
 
             if (characterId.HasValue && characterId.Value != 0)
             {
@@ -226,8 +228,9 @@ public sealed partial class KaleidoscopeDbService
             using var cmd = conn.CreateCommand();
             cmd.Parameters.AddWithValue("$iid", (long)mapping.Value.ItemId);
             cmd.Parameters.AddWithValue("$cont", (int)mapping.Value.Container);
-            cmd.Parameters.AddWithValue("$start", start.Ticks);
-            cmd.Parameters.AddWithValue("$end", end.Ticks);
+            var (startTicks, endTicks) = HistoryRange.ToUtcBounds(start, end);   // rows are stored in UTC ticks
+            cmd.Parameters.AddWithValue("$start", startTicks);
+            cmd.Parameters.AddWithValue("$end", endTicks);
 
             if (characterId.HasValue && characterId.Value != 0)
             {
@@ -244,7 +247,8 @@ public sealed partial class KaleidoscopeDbService
             }
 
             var deleted = cmd.ExecuteNonQuery();
-            LogService.Info(LogCategory.Database, $"[KaleidoscopeDb] Deleted {deleted} history rows for '{variable}' between {start:O} and {end:O}");
+            LogService.Info(LogCategory.Database,
+                $"[KaleidoscopeDb] Deleted {deleted} history rows for '{variable}' between {new DateTime(startTicks, DateTimeKind.Utc):O} and {new DateTime(endTicks, DateTimeKind.Utc):O} (picked {start:yyyy-MM-dd HH:mm} to {end:yyyy-MM-dd HH:mm} local)");
             return deleted;
         });
     }
@@ -271,8 +275,9 @@ public sealed partial class KaleidoscopeDbService
             using var cmd = conn.CreateCommand();
             cmd.Parameters.AddWithValue("$iid", (long)mapping.Value.ItemId);
             cmd.Parameters.AddWithValue("$cont", (int)mapping.Value.Container);
-            cmd.Parameters.AddWithValue("$start", start.Ticks);
-            cmd.Parameters.AddWithValue("$end", end.Ticks);
+            var (startTicks, endTicks) = HistoryRange.ToUtcBounds(start, end);   // rows are stored in UTC ticks
+            cmd.Parameters.AddWithValue("$start", startTicks);
+            cmd.Parameters.AddWithValue("$end", endTicks);
 
             if (characterId.HasValue && characterId.Value != 0)
             {

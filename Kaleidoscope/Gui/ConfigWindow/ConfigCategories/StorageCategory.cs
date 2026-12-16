@@ -987,17 +987,18 @@ public sealed class StorageCategory : IConfigCategory, IDisposable
     private void DrawDateRangeSection()
     {
         ImGui.TextUnformatted("Date Range");
-        ImGuiHelpers.HelpMarker("Select the start and end date/time for the data to delete. Only points within this range will be affected.", sameLine: true, wrapMultiplier: 25f);
+        ImGuiHelpers.HelpMarker("Select the start and end date/time (your local time) for the data to delete. Only points within this range, including the whole end minute, will be affected.", sameLine: true, wrapMultiplier: 25f);
 
         // Show cached data range (refreshed via RefreshPreview, not every frame)
         if (_cachedDataRange.earliest.HasValue && _cachedDataRange.latest.HasValue)
         {
             ImGui.TextColored(new System.Numerics.Vector4(0.7f, 0.7f, 0.7f, 1.0f),
-                $"Available data: {_cachedDataRange.earliest.Value:yyyy-MM-dd HH:mm} to {_cachedDataRange.latest.Value:yyyy-MM-dd HH:mm}");
+                $"Available data: {_cachedDataRange.earliest.Value.ToLocalTime():yyyy-MM-dd HH:mm} to {_cachedDataRange.latest.Value.ToLocalTime():yyyy-MM-dd HH:mm}");
             
             ImGui.SameLine();
-            var earliestCopy = _cachedDataRange.earliest.Value;
-            var latestCopy = _cachedDataRange.latest.Value;
+            // The pickers hold local time; the range comes back in UTC.
+            var earliestCopy = _cachedDataRange.earliest.Value.ToLocalTime();
+            var latestCopy = _cachedDataRange.latest.Value.ToLocalTime();
             if (ImGui.SmallButton("Use Full Range##UseFullRange"))
             {
                 _startDatePicker?.Select(earliestCopy);
